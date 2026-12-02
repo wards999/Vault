@@ -1527,12 +1527,15 @@ class RecentList(QFrame):
 
 class EntryChips(QWidget):
     """Entries chosen with "Show in toolbar", as chips along the top of the list and details: click
-    one to show that entry. Those that don't fit go in a "+N" menu at the end."""
+    one to show that entry. A second row when they don't fit in one; those that don't fit in two go in
+    a "+N" menu at the end."""
 
     picked = Signal(str)  # an entry's uuid
     removed = Signal(str)
     copy = Signal(str, str)  # an entry's uuid, and "username", "password" or "totp" (its right-click menu)
-    HEIGHT, CHIP_HEIGHT, GAP = 42, 28, 6
+    HEIGHT, CHIP_HEIGHT, GAP = 42, 28, 6  # (HEIGHT: with one row)
+    ROWS = 2  # at most, so many pins can't push the entries far down
+    ROW = CHIP_HEIGHT + GAP  # each row after the first adds this
     LEFT, RIGHT = 22, 14  # in line with the list's heading
 
     def __init__(self, parent=None):
@@ -1595,31 +1598,42 @@ class EntryChips(QWidget):
         self._place()
 
     def _place(self):
-        """Lays the chips out left to right; when they don't all fit, the rest go behind "+N"."""
+        """Lays the chips out left to right, onto a second row when they don't fit in one; when they don't
+        fit in two, the rest go behind "+N" at the end of the last row. The strip is as tall as its rows."""
         room = self.width() - self.LEFT - self.RIGHT
         widths = [button.sizeHint().width() for *_rest, button in self.chips]
-        fits = len(widths)
-        if sum(widths) + self.GAP * (len(widths) - 1) > room:
-            self.more.setText(f"+{len(widths)}")  # (widest it gets: room for it is kept below)
-            room -= self.more.sizeHint().width() + self.GAP
-            used, fits = 0, 0
+
+        def lay(last_room):
+            """(row, x) for each chip that fits, in order; the last row has `last_room`."""
+            spots, row, x = [], 0, 0
             for w in widths:
-                if used + w > room:
+                if x and x + w > (last_room if row == self.ROWS - 1 else room) and row < self.ROWS - 1:
+                    row, x = row + 1, 0
+                if x + w > (last_room if row == self.ROWS - 1 else room):
                     break
-                used += w + self.GAP
-                fits += 1
-        x, y = self.LEFT, (self.HEIGHT - self.CHIP_HEIGHT) // 2 + 4
+                spots.append((row, x))
+                x += w + self.GAP
+            return spots
+
+        spots = lay(room)
+        if len(spots) < len(widths):
+            self.more.setText(f"+{len(widths)}")  # (widest it gets: room for it is kept on the last row)
+            spots = lay(room - self.more.sizeHint().width() - self.GAP)
+        top = (self.HEIGHT - self.CHIP_HEIGHT) // 2 + 4
         for i, (*_rest, button) in enumerate(self.chips):
-            button.setVisible(i < fits)
-            if i < fits:
-                button.setGeometry(x, y, widths[i], self.CHIP_HEIGHT)
-                x += widths[i] + self.GAP
-        self.hidden = self.chips[fits:]
+            button.setVisible(i < len(spots))
+            if i < len(spots):
+                row, x = spots[i]
+                button.setGeometry(self.LEFT + x, top + row * self.ROW, widths[i], self.CHIP_HEIGHT)
+        self.hidden = self.chips[len(spots):]
         self.more.setVisible(bool(self.hidden))
+        rows = spots[-1][0] + 1 if spots else 1
         if self.hidden:
+            row, x = (spots[-1][0], spots[-1][1] + widths[len(spots) - 1] + self.GAP) if spots else (0, 0)
             self.more.setText(f"+{len(self.hidden)}")
             self.more.setToolTip(f"{len(self.hidden)} more")
-            self.more.setGeometry(x, y, self.more.sizeHint().width(), self.CHIP_HEIGHT)
+            self.more.setGeometry(self.LEFT + x, top + row * self.ROW, self.more.sizeHint().width(), self.CHIP_HEIGHT)
+        self.setFixedHeight(self.HEIGHT + (rows - 1) * self.ROW)
 
     def _more_menu(self):
         menu = RoundMenu(parent=self)

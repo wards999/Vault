@@ -131,19 +131,39 @@ QTest.qWait(QApplication.styleHints().mouseDoubleClickInterval() + 100)
 QTest.mouseClick(viewport, Qt.LeftButton, Qt.NoModifier, pin().center()); wait(lambda: not v.chips.isVisible())
 ok("clicked again: gone", not v.chips.isVisible() and not v.delegate.pinned)
 
-# Many chips in a narrow window: the rest behind "+N"
+# Many chips: a second row when they don't fit in one; in a narrow window, the rest behind "+N"
 for e in v.db.entries:
     if not e["in_bin"]:
         v.set_in_toolbar(e["uuid"], True)
 wait(lambda: len(v.chips.chips) == sum(not e["in_bin"] for e in v.db.entries))
+C = vault.EntryChips
 total = len(v.chips.chips)
-v.chips.setMaximumWidth(230); QTest.qWait(100)  # (narrower than the window can go)
+widths = [b.sizeHint().width() for *_r, b in v.chips.chips]
+def rows():
+    return sorted({b.y() for *_r, b in v.chips.chips if b.isVisible()})
+def set_width(w):
+    v.chips.setMaximumWidth(w); QTest.qWait(150)
+set_width(C.LEFT + C.RIGHT + sum(widths) + C.GAP * (total - 1) + 2)  # (just fits in one row)
+ok("all fit in one row: one row", len(rows()) == 1 and v.chips.height() == C.HEIGHT and not v.chips.more.isVisible(),
+   (rows(), v.chips.height()))
+set_width(C.LEFT + C.RIGHT + (sum(widths) + C.GAP * (total - 1)) // 2 + max(widths) + C.GAP)
+ok("half as wide: all of them, on two rows", len(rows()) == 2 and not v.chips.more.isVisible()
+   and all(b.isVisible() for *_r, b in v.chips.chips), (rows(), v.chips.more.isVisible()))
+ok("…the strip a row taller", v.chips.height() == C.HEIGHT + C.ROW, v.chips.height())
+ok("…the second row in order under the first", rows()[1] - rows()[0] == C.ROW
+   and [b.y() for *_r, b in v.chips.chips] == sorted(b.y() for *_r, b in v.chips.chips))
+v.chips.grab().save(str(s / "chips-two-rows.png"))
+set_width(C.LEFT + C.RIGHT + sum(sorted(widths)[:2]) + C.GAP - 1)  # (one chip a row: three need +N)
 shown = sum(b.isVisible() for *_r, b in v.chips.chips)
 v.chips.grab().save(str(s / "chips-narrow.png"))
-ok("narrow: some chips, then +N for the rest", v.chips.more.isVisible() and shown + len(v.chips.hidden) == total
-   and v.chips.more.text() == f"+{len(v.chips.hidden)}", (shown, total, v.chips.more.text()))
-v.chips.setMaximumWidth(16777215); QTest.qWait(200)
+ok("narrow: two rows, then +N for the rest", len(rows()) == 2 and v.chips.more.isVisible()
+   and shown + len(v.chips.hidden) == total and v.chips.more.text() == f"+{len(v.chips.hidden)}",
+   (rows(), shown, total, v.chips.more.text()))
+ok("…+N at the end of the second row", v.chips.more.y() == rows()[1]
+   and v.chips.more.geometry().right() <= v.chips.width() - C.RIGHT, v.chips.more.geometry())
+set_width(16777215)
 ok("wide again: all of them", not v.chips.more.isVisible() and all(b.isVisible() for *_r, b in v.chips.chips))
+ok("…back to one row when they fit", len(rows()) > 1 or v.chips.height() == C.HEIGHT, (rows(), v.chips.height()))
 v.chips.grab().save(str(s / "chips.png"))
 
 print(f"--- {'ALL PASSED' if not fails else str(len(fails)) + ' FAILED'}", flush=True)
