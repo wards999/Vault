@@ -68,3 +68,18 @@ pick(w, "Recycle Bin")
 w.close()
 w, _ = open_window(a)
 print(ok(w.vault.list_title.text() == "Recycle Bin"), "remembered Recycle Bin reopens:", w.vault.list_title.text())
+
+# The last selected entry is selected again when the database opens
+w.close()
+w, db = open_window(b)  # (B remembers Work)
+rows = w.vault.model.entries
+target = rows[-1] if len(rows) > 1 else rows[0]
+w.vault.table.selectRow(rows.index(target)); QTest.qWait(100)
+w.close()
+w, _ = open_window(b)
+current = w.vault.current_entry() or {}
+print(ok(current.get("uuid") == target["uuid"]), "reopened: the last selected entry is selected again:", current.get("title"))
+w.close()
+w, _ = open_window(a)
+print(ok((w.vault.current_entry() or {}).get("uuid") != target["uuid"] or len(rows) == 1),
+      "database A keeps its own")

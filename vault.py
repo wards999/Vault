@@ -2780,6 +2780,7 @@ class VaultView(QWidget):
         self._set_tree_icons()
         if not keep_state:  # opening the database: go back to the folder used last time,
             folder = self._remembered_folder(db)  # unless it has since been moved to the Recycle Bin
+            select_uuid = select_uuid or setting(self._db_key("last_entry", db), "") or None  # and entry
             if folder in items and folder != db.bin_id and items[folder].data(0, Qt.UserRole + 1):
                 folder = None
         if folder in items:
@@ -3149,6 +3150,8 @@ class VaultView(QWidget):
 
     def _on_row(self, current, _previous):
         e = self.model.data(current, Qt.UserRole) if current.isValid() else None
+        if e is not None and self.db is not None:  # shown again next time the database opens (its id only)
+            settings.setValue(self._db_key("last_entry", self.db), e["uuid"])
         self.notes.set_entry(e)
         # Another entry picked while editing: finish the edit (asking about unsaved changes). The same
         # one again (e.g. after the list reloads) keeps the form.
@@ -4207,7 +4210,13 @@ class EntryForm:
         outer, self.form = self.form, QVBoxLayout(self.login_box)
         self.form.setContentsMargins(0, 0, 0, 0)
         self.form.setSpacing(6)
-        self._field("Username", self.username)
+        self.form.addWidget(caption("Username"))
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        row.addWidget(self.username, 1)
+        self.copy_username = copy_button("Copy username", lambda: self._copy_typed(self.username, "Username"))
+        row.addWidget(self.copy_username)
+        self.form.addLayout(row)
         self._setup_username_suggestions()
 
         self.form.addWidget(caption("Password"))
@@ -4220,6 +4229,8 @@ class EntryForm:
         row.addWidget(self.show_pw)
         if self.in_pane:  # the title bar's Show passwords button shows or hides it instead
             self.show_pw.hide()
+        self.copy_password = copy_button("Copy password", lambda: self._copy_typed(self.password, "Password"))
+        row.addWidget(self.copy_password)
         self.gen_btn = TransparentPushButton(icon("SYNC", "ROBOT"), "Generate")
         self.gen_btn.setToolTip("Generate a new password (and show the options)")
         self.gen_btn.clicked.connect(self._generate)
@@ -4290,6 +4301,11 @@ class EntryForm:
     def _field(self, label, widget):
         self.form.addWidget(caption(label))
         self.form.addWidget(widget)
+
+    def _copy_typed(self, line, label):
+        """Copies what's in a field now, saved or not (e.g. a new entry's password, to paste into the
+        site's sign-up form before saving). Not counted as using an entry: there may not be one yet."""
+        self.window().copy_secret(line.text(), label, used=False)
 
     # ---- username suggestions
     # A dropdown list that floats over the fields below the Username field, so the dialog doesn't
@@ -6879,12 +6895,15 @@ class MainWindow(FluentWindow):
         bar.addWidget(button)
         bar.show()
 
-    def copy_secret(self, text, label, notify=True):
+    def copy_secret(self, text, label, notify=True, used=True):
+        """`used`: counts as using the selected entry (Recently used); every copy from the list is of the
+        selected entry (its card's buttons select it first). Not for the entry form's own copy buttons."""
         if not text:
             return
         QApplication.clipboard().setMimeData(secret_mime_data(text))
         self._copied = text
-        self.vault.mark_used()  # (every copy is of the selected entry: its card's buttons select it first)
+        if used:
+            self.vault.mark_used()
         seconds = clipboard_seconds()
         if seconds:
             QTimer.singleShot(seconds * 1000, lambda: self._clear_clipboard(text))
