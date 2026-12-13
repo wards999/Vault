@@ -15,7 +15,7 @@ for plat in ("win32", "darwin"):
     sys.platform = plat
     vault.quickunlock._verifier = False  # check again for this "platform"
     try:
-        texts = [l.text() for l in vault.SettingsView(*[lambda *a: None] * 8).findChildren(QLabel)]
+        texts = [l.text() for l in vault.SettingsView(*[lambda *a: None] * 9).findChildren(QLabel)]
         tips = [vault.shortcut_text("New entry (Ctrl+N)")]
     finally:
         sys.platform = real

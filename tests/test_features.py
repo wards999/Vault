@@ -122,7 +122,7 @@ print(ok(v.notes.totp_box.isVisible() and v.notes.totp_code.text().replace(" ", 
 v.table.setFocus()
 v.copy_totp()
 QTest.qWait(200)
-print(ok(QApplication.clipboard().text() == pyotp.TOTP(secret).now()), "copy 2FA code")
+print(ok(pyotp.TOTP(secret).verify(QApplication.clipboard().text(), valid_window=1)), "copy 2FA code")  # (the code may roll over meanwhile)
 QApplication.clipboard().clear()
 w.grab().save(str(s / "feat_main.png"))
 
