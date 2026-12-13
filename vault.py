@@ -62,6 +62,7 @@ import quickunlock
 import store
 import systemlock
 import totp
+import updater
 from store import Database, Op
 
 if sys.platform == "win32":  # for smooth resizing and the taskbar pictures (MainWindow.nativeEvent)
@@ -70,7 +71,12 @@ if sys.platform == "win32":  # for smooth resizing and the taskbar pictures (Mai
     from qframelesswindow.windows.c_structures import LPNCCALCSIZE_PARAMS
     import taskbarpreview
 
-VERSION = "1.5.7"  # releases are tagged v<VERSION> (see .github/workflows/build.yml)
+VERSION = "1.6.0"  # releases are tagged v<VERSION> (see .github/workflows/build.yml); updater.py compares them
+
+if __name__ == "__main__" and sys.argv[1:2] == ["update"]:  # `Vault update`: checks and reports, never installs
+    sys.exit(updater.cli(VERSION))
+if __name__ == "__main__" and sys.argv[1:2] == ["--install-update"]:  # the new build, started by updater.hand_over
+    sys.exit(updater.finish_install(*sys.argv[2:5]))
 IDLE_LOCK_CHOICES = {"Never": 0, "After 1 minute": 1, "After 2 minutes": 2, "After 5 minutes": 5,
                      "After 10 minutes": 10, "After 15 minutes": 15, "After 30 minutes": 30, "After 1 hour": 60,
                      "After 2 hours": 120, "After 5 hours": 300}
@@ -5842,7 +5848,7 @@ class HealthView(QWidget):
 
 class SettingsView(ScrollArea):
     def __init__(self, on_colorize, on_density, on_fetch_missing, on_refresh_icons, on_quick_unlock, on_idle_minutes,
-                 on_list_text, on_find_icons, parent=None):
+                 on_list_text, on_find_icons, on_check_updates, parent=None):
         super().__init__(parent)
         self.setObjectName("view-settings")
         self.setWidgetResizable(True)
@@ -5985,6 +5991,14 @@ class SettingsView(ScrollArea):
         self.health_card.setToolTip("Open the full report: weak, reused, missing and expired passwords")
         self.health_card.setCursor(Qt.PointingHandCursor)
         root.addWidget(self.health_card)
+        # Updates: only when asked (docs/decisions/0001-updates-on-request.md)
+        root.addSpacing(8)
+        root.addWidget(SubtitleLabel("Updates"))
+        self.check_updates = PushButton(FIF.SYNC, "Check for updates")
+        self.check_updates.clicked.connect(on_check_updates)
+        root.addWidget(self._row(
+            f"Vault {VERSION}", "Vault never checks or updates by itself. This asks GitHub once whether there's a "
+            "newer version; nothing is downloaded until you choose Update now.", self.check_updates))
         root.addStretch(1)
         root.addWidget(caption(f"Vault {VERSION}"), 0, Qt.AlignRight)
 
@@ -6563,7 +6577,8 @@ class MainWindow(FluentWindow):
                                           on_quick_unlock=self._set_quick_unlock,
                                           on_idle_minutes=lambda minutes: self.idle.set_minutes(minutes),
                                           on_list_text=self.vault.set_list_text_size,
-                                          on_find_icons=self.find_icons_by_name)
+                                          on_find_icons=self.find_icons_by_name,
+                                          on_check_updates=self.check_for_updates)
         self.addSubInterface(self.settings_view, FIF.SETTING, "Settings", NavigationItemPosition.BOTTOM)
         self.vault.listTextChanged.connect(self.settings_view.show_list_text_size)
         # The sidebar (folders, Password health, Settings) instead of the UI library's icon strip,
@@ -6588,6 +6603,15 @@ class MainWindow(FluentWindow):
         self.saver.status.connect(self.vault.set_save_status)
         self.saver.reloaded.connect(self._on_reloaded)
         self._closing = False
+        self._updating = False  # a check or an update is running
+        if sys.platform == "darwin":  # Vault > Check for Updates… (macOS puts it in the app menu)
+            from PySide6.QtGui import QAction
+            from PySide6.QtWidgets import QMenuBar
+            self._menu_bar = QMenuBar()  # no parent: macOS's own menu bar
+            check = QAction("Check for Updates…", self)
+            check.setMenuRole(QAction.MenuRole.ApplicationSpecificRole)
+            check.triggered.connect(self.check_for_updates)
+            self._menu_bar.addMenu("Vault").addAction(check)
 
         # Window size and position (including maximised) are remembered.
         geometry = settings.value("window_geometry")
@@ -6825,6 +6849,82 @@ class MainWindow(FluentWindow):
         if sys.platform == "win32" and getattr(self, "locked", False):
             taskbarpreview.invalidate(int(self.winId()))  # the thumbnail's shape follows the window's
 
+    # ---- updates on request (updater.py; docs/decisions/0001-updates-on-request.md)
+
+    def _update_box(self, title, text, yes=None):
+        """A message over the window: with `yes`, that button and Later (True if `yes` was chosen)."""
+        box = MessageBox(title, text, self)
+        if yes:
+            box.yesButton.setText(yes)
+            box.cancelButton.setText("Later")
+        else:
+            box.cancelButton.hide()
+        return bool(box.exec())
+
+    def check_for_updates(self):
+        """One request to GitHub; nothing is downloaded unless Update now is chosen."""
+        if self._updating:
+            return
+        self._updating = True
+        self.settings_view.check_updates.setEnabled(False)
+        self.settings_view.check_updates.setText("Checking…")
+        run_in_background(self, lambda: updater.check(VERSION), self._update_checked)
+
+    def _update_checked(self, found, error):
+        self._updating = False
+        self.settings_view.check_updates.setEnabled(True)
+        self.settings_view.check_updates.setText("Check for updates")
+        if error:
+            self._update_box("Couldn't check for updates", str(error))
+        elif found is None:
+            self._update_box(f"You have the newest build (v{VERSION})",
+                             "Vault never updates by itself; check again here whenever you like.")
+        elif not FROZEN:
+            self._update_box(f"{found.tag} is available", "This Vault runs from its source code: update it with git pull.")
+        elif self._update_box(f"{found.tag} is available",
+                              f"This is v{VERSION}. Update now downloads {found.tag} from GitHub, checks it against "
+                              "the fingerprint GitHub publishes for it, installs it and restarts Vault (you'll unlock "
+                              "again). Nothing is installed if the check fails.", yes="Update now"):
+            self._update_now(found)
+
+    def _update_now(self, found):
+        self._updating = True
+        bar = InfoBar.info(f"Updating to {found.tag}", "Downloading and checking it…", orient=Qt.Horizontal,
+                           isClosable=False, position=InfoBarPosition.TOP_RIGHT, duration=-1, parent=self)
+
+        def work():
+            path = updater.download(found)
+            if sys.platform == "darwin":
+                return updater.install_mac(path, found.tag)  # the new Vault.app, in place of this one
+            return updater.unpack(path, found.tag)  # installed by itself once this Vault has quit
+
+        def done(target, error):
+            bar.close()
+            if error:
+                self._updating = False
+                self._update_box("Not updated", str(error))
+                return
+            if not self.locked:
+                self.vault.notes.save_notes()
+            self.saver.flush(lambda: self._restart_into(target))  # unsaved edits first
+
+        run_in_background(self, work, done)
+
+    def _restart_into(self, target):
+        """Hands over to the new Vault (it waits for this one to quit), then quits."""
+        try:
+            if sys.platform == "darwin":
+                updater.relaunch_mac(target)
+            else:  # the new build copies itself into this Vault's folder (Windows may ask for permission)
+                updater.hand_over(target, updater.running_folder())
+        except (updater.UpdateError, OSError) as exc:
+            self._updating = False
+            self._update_box("Not updated", str(exc))
+            return
+        self._closing = True
+        self.close()
+        QApplication.quit()
+
     def save_geometry(self):
         if not self.isFullScreen():  # next time, open as it was before going full screen
             settings.setValue("window_geometry", self.saveGeometry())
@@ -7048,6 +7148,9 @@ class MainWindow(FluentWindow):
 
 
 if __name__ == "__main__":
+    if FROZEN and sys.platform == "win32":  # what an update left: replaced files, the download
+        updater.remove_leftovers()
+        updater.clean_downloads()
     if sys.platform == "win32":
         # Own taskbar identity, so Windows shows Vault's icon rather than Python's (when run from source).
         import ctypes

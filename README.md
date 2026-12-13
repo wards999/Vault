@@ -23,6 +23,13 @@ nothing to install.
 
 Then choose your database file, type your master password and click **Unlock**.
 
+**Updating:** Vault never checks or updates by itself. When you want to, use **Settings → Updates →
+Check for updates** (on a Mac also **Vault → Check for Updates…**). It asks GitHub once; if there's a
+newer version, **Update now** downloads it, checks it against the SHA-256 fingerprint GitHub publishes
+for it (nothing is installed if they differ), installs it and restarts Vault. On Windows the new
+version replaces the old one in its folder, keeping `Vault.ini` and the backups; `Vault.exe update`
+only reports whether there's a newer version.
+
 ## Features
 
 - **A list of entries** with folders alongside, and the selected entry's details beside the list or,
@@ -109,6 +116,8 @@ Then choose your database file, type your master password and click **Unlock**.
   with no release yet, runs the tests, builds both apps, then creates the tag `v<VERSION>` and
   publishes the release. Pushing the tag yourself also works (for example
   `git tag v1.0.5; git push origin main v1.0.5`); it's refused if the tag doesn't match `VERSION`.
+  The updater finds releases by these tags and file names (`Vault-v<VERSION>-windows.zip`,
+  `Vault-v<VERSION>-mac.dmg`): keep them (see `docs/decisions/0001-updates-on-request.md`).
 
 Built with Python, PySide6, [PySide6-Fluent-Widgets](https://github.com/zhiyiYo/PyQt-Fluent-Widgets)
 and [pykeepass](https://github.com/libkeepass/pykeepass).
