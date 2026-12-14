@@ -71,7 +71,7 @@ if sys.platform == "win32":  # for smooth resizing and the taskbar pictures (Mai
     from qframelesswindow.windows.c_structures import LPNCCALCSIZE_PARAMS
     import taskbarpreview
 
-VERSION = "1.6.0"  # releases are tagged v<VERSION> (see .github/workflows/build.yml); updater.py compares them
+VERSION = "1.6.1"  # releases are tagged v<VERSION> (see .github/workflows/build.yml); updater.py compares them
 
 if __name__ == "__main__" and sys.argv[1:2] == ["update"]:  # `Vault update`: checks and reports, never installs
     sys.exit(updater.cli(VERSION))
