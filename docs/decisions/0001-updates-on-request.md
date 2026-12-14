@@ -29,14 +29,18 @@ the one GitHub publishes for it.
     `_internal\`) into the folder Vault runs from, all or nothing, and starts Vault from there.
     Vault is portable (no service, no installer), so "installed" means that folder: it holds the
     user's `Vault.ini` and backups, which are never touched. Replaced files are renamed `*.old` first
-    and deleted (as are earlier downloads) at the next start. If the folder needs administrator rights
+    and deleted once the copy is done. If the folder needs administrator rights
     (e.g. Program Files), Windows asks before the new build runs. If the copy fails, everything is put
     back, the user is told why, and the old Vault opens.
   - **Mac** (Python's urllib in place of URLSession): `hdiutil attach -nobrowse -readonly`, `ditto`
     the `.app` beside the running one, `codesign --verify --deep --strict` the copy, swap it in place
     of the running app, unmount, and relaunch through a small shell that waits for the old process to
     quit, then `open`s the new one. If the app's folder isn't writable, the user is told to open the
-    dmg from GitHub and drag Vault there by hand.
+    dmg from GitHub and drag Vault there by hand. The old app is deleted by that shell once the old
+    process has quit (deleting it while it runs could crash it before the restart).
+- **Tidying up:** nothing is left behind. The download is deleted once unpacked or mounted; the new
+  Vault deletes the updates folder as it starts (retrying for a minute, as the installer step runs
+  from there and may still be closing) and any old or half-copied app an interrupted update left.
 - **Run from source** (`python vault.py`), it only checks and says to `git pull`.
 
 ## Why

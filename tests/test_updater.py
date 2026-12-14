@@ -118,6 +118,36 @@ if sys.platform == "win32":
        and not list(dest.rglob("*.old")), list(dest.rglob("*.old")))
 ok("a writable folder is seen as writable", updater.folder_writable(dest))
 
+# ---- tidying up after an update
+downloads = updater.updates_dir()
+build(downloads / "Vault-v1.7.0" / "Vault", "1.7.0")
+(downloads / "Vault-v1.7.0.zip").write_text("zip")
+if sys.platform == "win32":  # the installer step still closing: a file held for 2 s more
+    import threading, time
+    handle = CreateFileW(str(downloads / "Vault-v1.7.0" / "Vault" / "Vault.exe"), 0x80000000, 1, None, 3, 0, None)
+    threading.Timer(2, lambda: ctypes.windll.kernel32.CloseHandle(handle)).start()
+    start = time.monotonic()
+    updater.clean_downloads(seconds=20)
+    ok("downloads: a file still in use is waited for, then everything deleted",
+       not downloads.exists() and not downloads.parent.exists() and 1.5 < time.monotonic() - start < 10,
+       (downloads.exists(), round(time.monotonic() - start, 1)))
+else:
+    updater.clean_downloads(seconds=5)
+    ok("downloads: everything deleted", not downloads.exists() and not downloads.parent.exists())
+downloads.mkdir(parents=True); (downloads.parent / "keep.txt").write_text("x")
+updater.clean_downloads(seconds=5)
+ok("…but Vault's data folder stays if anything else is in it", not downloads.exists() and (downloads.parent / "keep.txt").exists())
+
+mac = work / "Applications"
+for name in ("Vault.app", ".Vault-old.app", ".Vault-v1.7.0.app", "Other.app"):
+    (mac / name / "Contents").mkdir(parents=True)
+real_running_app = updater.running_app
+updater.running_app = lambda: mac / "Vault.app"
+updater.remove_mac_leftovers()
+updater.running_app = real_running_app
+ok("Mac: an old or half-copied Vault beside the app is removed, nothing else",
+   sorted(f.name for f in mac.iterdir()) == ["Other.app", "Vault.app"], sorted(f.name for f in mac.iterdir()))
+
 shutil.rmtree(work, ignore_errors=True)
 print(f"--- {'ALL PASSED' if not fails else str(len(fails)) + ' FAILED'}", flush=True)
 sys.stdout.flush(); os._exit(1 if fails else 0)

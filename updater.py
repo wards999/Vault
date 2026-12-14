@@ -321,11 +321,24 @@ def finish_install(new, dest, pid):
     return code
 
 
-def clean_downloads():
-    """At start-up: deletes what earlier updates downloaded (unless this Vault runs from there)."""
+def clean_downloads(seconds=60):
+    """At start-up (on a worker thread): deletes what earlier updates downloaded. Right after an
+    update the new build's installer step, which runs from there, may still be closing: so it tries
+    again every second for a while, then leaves the rest to the next start."""
+    import time
     folder = updates_dir()
-    if folder.is_dir() and folder not in running_folder().parents:
+    if folder in running_folder().parents:
+        return  # (a Vault run from the download folder itself)
+    end = time.monotonic() + seconds
+    while folder.exists():
         shutil.rmtree(folder, ignore_errors=True)
+        if not folder.exists() or time.monotonic() > end:
+            break
+        time.sleep(1)
+    try:
+        folder.parent.rmdir()  # Vault's data folder too, if nothing else is in it
+    except OSError:
+        pass
 
 
 def wait_for_exit(pid, seconds=60):
@@ -398,14 +411,25 @@ def install_mac(dmg, tag):
     except OSError as exc:
         shutil.rmtree(staged, ignore_errors=True)
         raise UpdateError(f"couldn't swap in the new Vault ({exc}); this one was kept") from None
-    shutil.rmtree(old, ignore_errors=True)
-    return app
+    return app  # (the old one, still running, is deleted by relaunch_mac once it has quit)
 
 
 def relaunch_mac(app):
-    """Reopens `app` once this process has quit (a small shell waits for it)."""
-    subprocess.Popen(["/bin/sh", "-c", 'while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; /usr/bin/open "$0"',
-                      str(app), str(os.getpid())], start_new_session=True, close_fds=True)
+    """Once this process has quit (a small shell waits for it), deletes the old app it ran from and
+    opens the new one."""
+    old = Path(app).parent / ".Vault-old.app"
+    subprocess.Popen(["/bin/sh", "-c", 'while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; '
+                      '/bin/rm -rf "$2"; /usr/bin/open "$0"', str(app), str(os.getpid()), str(old)],
+                     start_new_session=True, close_fds=True)
+
+
+def remove_mac_leftovers():
+    """At start-up: an old or half-copied app an interrupted update left beside Vault.app."""
+    app = running_app()
+    if app is None:
+        return
+    for leftover in app.parent.glob(".Vault-*.app"):
+        shutil.rmtree(leftover, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- `Vault update`

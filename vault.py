@@ -7148,9 +7148,12 @@ class MainWindow(FluentWindow):
 
 
 if __name__ == "__main__":
-    if FROZEN and sys.platform == "win32":  # what an update left: replaced files, the download
-        updater.remove_leftovers()
-        updater.clean_downloads()
+    if FROZEN:  # what an update left: replaced files, an old app, the download
+        if sys.platform == "win32":
+            updater.remove_leftovers()
+        else:
+            updater.remove_mac_leftovers()
+        threading.Thread(target=updater.clean_downloads, daemon=True).start()
     if sys.platform == "win32":
         # Own taskbar identity, so Windows shows Vault's icon rather than Python's (when run from source).
         import ctypes
