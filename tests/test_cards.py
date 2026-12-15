@@ -383,7 +383,8 @@ start = time.perf_counter()
 for _ in range(30):
     bar.setValue(bar.value() + 7); cards.viewport().repaint()
 each = (time.perf_counter() - start) / 30 * 1000
-ok(f"drawing a frame is quick ({each:.1f} ms)", each < 16, each)
+limit = 40 if os.environ.get("CI") else 16  # (GitHub's shared test machines draw without a GPU, and vary)
+ok(f"drawing a frame is quick ({each:.1f} ms)", each < limit, each)
 
 # ---- a long name wraps (up to three lines), its row growing to fit
 e = v.model.entries[row_of("Wifi")]
