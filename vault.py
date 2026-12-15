@@ -29,7 +29,8 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     Qt, QAbstractTableModel, QEvent, QEventLoop, QModelIndex, QObject, QRect, QSettings, QSize,
-    QTimer, QUrl, Signal, QMimeData, QByteArray, QPoint, QPointF, QRectF,
+    QTimer, QUrl, Signal, QMimeData, QByteArray, QPoint, QPointF, QRectF, QAbstractAnimation, QEasingCurve,
+    QVariantAnimation,
 )
 from PySide6.QtGui import (
     QColor, QCursor, QDesktopServices, QFont, QFontDatabase, QFontInfo, QFontMetrics, QIcon, QImage, QInputMethodEvent,
@@ -40,6 +41,7 @@ from PySide6.QtWidgets import (
     QFileDialog, QHeaderView, QAbstractItemView, QSplitter, QSplitterHandle, QLineEdit, QTableWidgetItem,
     QStyledItemDelegate, QDialog, QGraphicsDropShadowEffect, QSizePolicy, QGridLayout, QButtonGroup,
     QStyle, QStyleOptionViewItem, QToolTip, QStackedWidget, QFrame, QPushButton, QListWidgetItem,
+    QAbstractScrollArea,
 )
 from qfluentwidgets import (
     FluentWindow, NavigationItemPosition, FluentIcon as FIF, setTheme, Theme,
@@ -1265,6 +1267,1273 @@ class EntryModel(QAbstractTableModel):
         return None
 
 
+# ---------------------------------------------------------------- card view (a trial: the List / Cards switch)
+
+_brand_colors = {}  # icon key -> QColor or None (an icon with no real colour)
+
+
+def brand_color(entry, icons):
+    """The colour an entry's card is tinted with: its site icon's main colour (from its most colourful
+    pixels), or its letter avatar's colour. None for an icon with no real colour (black, grey)."""
+    own = icons.own(entry) if icons else None
+    if own is None:
+        return QColor(AVATAR_COLORS[sum(map(ord, entry["title"])) % len(AVATAR_COLORS)])
+    icon_id, custom = entry["icon"]
+    key = custom or icon_id
+    if key not in _brand_colors:
+        image = own.pixmap(24, 24).toImage()
+        r = g = b = weight = 0.0
+        for y in range(image.height()):
+            for x in range(image.width()):
+                c = image.pixelColor(x, y)
+                w = c.alphaF() * c.hsvSaturationF() ** 2 * c.valueF()
+                r, g, b, weight = r + c.redF() * w, g + c.greenF() * w, b + c.blueF() * w, weight + w
+        color = None
+        if weight > 4:  # enough colourful pixels: their average, made clear enough to tint with
+            color = QColor.fromRgbF(r / weight, g / weight, b / weight)
+            h, s, l, _a = color.getHslF()
+            color = QColor.fromHslF(max(h, 0), max(s, 0.5), min(max(l, 0.35), 0.55))
+        _brand_colors[key] = color
+    return _brand_colors[key]
+
+
+class CardView(QAbstractScrollArea):
+    """The entries as cards in a grid (the List / Cards switch over the list; a trial for now). It shows
+    the list's own model with the list's selection, so everything that works on the selected entry
+    (details, shortcuts, menus) works here too.
+
+    - Each card is tinted with its site icon's colour; hovering shows Copy username, Copy password and
+      Open website, and an entry with 2FA shows its live code (click it to copy).
+    - Problems found by Password health show as a mark on the card.
+    - With no search: Recent above the entries (the pinned ones are the pins above the cards).
+    - The entries used most (counted on this computer, ids only) get double-width cards; worked out
+      when the database opens, so cards don't move while you look at them.
+    - A click on a pin above the cards finds its entry where it lives: the folders down to it
+      open, and the view glides to its card, opened.
+    - Drag a card onto a folder's stack, into an open folder, or among the entries not in a folder, to
+      move it there (as onto a folder in the sidebar).
+    - A click on a card opens it: the whole width, with the entry's details inside (no details panel
+      beside the cards); a click on its top, Escape, or choosing another entry closes it.
+    - The folders in the one shown are stacks: click one and it grows to the full width with its entries
+      inside, the folders around it staying in view; click its top to close it. Searching, Favourites and
+      Notes show a flat grid.
+    - Inside a folder (picked in the sidebar), a link at the top goes back up a level.
+    - Searching glides the cards to their new places rather than jumping."""
+
+    GAP = 10
+    MARKS = {"weak": "Weak", "reused": "Reused", "empty": "No password", "expired": "Expired", "old": "Old"}
+
+    def __init__(self, vault):
+        super().__init__()
+        self.vault = vault
+        self.model = vault.model
+        self.selection = vault.table.selectionModel()
+        self.big = frozenset()  # uuids shown double-width (set_usage)
+        self.slots = []  # [(section, row, QRectF, span)] in reading order (span 2: double width)
+        self.stacks = []  # [(folder, QRectF)]: the folders in the one shown, as stacks
+        self.panels = []  # [(folder, QRectF)]: open folders, grown to the full width with their entries inside
+        self.back = None  # (QRectF, folder id or None, name): the link up a level, inside a folder
+        self._grow = {}  # folder id -> QRectF: a folder just opened grows from where its stack was
+        self._open, self._stack_rows = set(), {}  # open stacks' folder ids; {folder id: its entries' rows}
+        self._subfolders = {}  # {folder id (None: the top): [folders in it]}
+        self.headings = []  # [(text, QRectF, section)]
+        self.height_ = 0
+        self.focus_slot = None  # the slot the keyboard is on (an entry can show in two sections)
+        self.hover = None  # (slot index, part)
+        self._press = None  # (pos, slot index) for dragging a card onto a folder
+        self._from = {}  # (section, uuid) -> QRectF, where each card starts gliding from
+        self._placed = {}  # (section, uuid) -> QRectF, each card's place in the last layout
+        self._t = 1.0
+        self._glide_next = False
+        self.setFrameShape(QFrame.NoFrame)
+        self.setStyleSheet("QAbstractScrollArea { background: transparent; border: none; }")
+        self.viewport().setAutoFillBackground(False)
+        self.viewport().setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        from qfluentwidgets.components.widgets.scroll_bar import SmoothScrollDelegate
+        self.scroll_delegate = SmoothScrollDelegate(self)
+        self.scroll_delegate.verticalSmoothScroll.setSmoothMode(SmoothMode.NO_SMOOTH)
+        self.scroll_delegate.verticalSmoothScroll.wheelEvent = self._wheel  # (the cards glide: see _wheel)
+        self._wheel_target = None
+        self.verticalScrollBar().setSingleStep(40)
+        self.verticalScrollBar().valueChanged.connect(lambda _v: (self.viewport().update(), self._place_details()))
+        self.opened = None  # (section, uuid): the card opened to show its details (the details panel, inside it)
+        self._drop = None  # (folder id or None, QRectF): where dragged cards would go, while dragging
+        self._dragging = False  # cards being dragged over the view: an empty place for "not in a folder"
+        self._zone = None  # QRectF of that place (only while dragging, when no entries are outside folders)
+        self.viewport().setAcceptDrops(True)
+        self.drag_scroll = QTimer(self, interval=30, timeout=self._drag_scroll)  # (near the top or bottom edge)
+        self._drag_y = 0
+
+        self.glide = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=180)
+        self.glide.setEasingCurve(QEasingCurve.OutCubic)
+        self.glide.valueChanged.connect(self._glided)
+        self.scroller = QVariantAnimation(self, duration=420)  # (gliding: the wheel, or to a revealed card)
+        self.scroller.setEasingCurve(QEasingCurve.InOutCubic)
+        self.scroller.valueChanged.connect(lambda value: self.verticalScrollBar().setValue(int(value)))
+        self.layout_timer = QTimer(self, singleShot=True, interval=0, timeout=self.relayout)
+        self.model.modelReset.connect(self._entries_changed)
+        self.model.layoutChanged.connect(self._entries_changed)
+        self.model.dataChanged.connect(lambda *_: self.viewport().update())
+        self.selection.currentChanged.connect(self._current_changed)
+        self.tick = QTimer(self, interval=1000, timeout=self._tick)  # the 2FA codes and their countdowns
+
+    # ---- what's shown where
+
+    def k(self):
+        return self.vault._list_text / 100
+
+    def set_usage(self, counts, glide=False):
+        """The entries used most get double-width cards: at most one in twelve of the database's entries
+        (up to 6), used twice or more. Updated as entries are used (glide: the cards move over)."""
+        db = self.vault.db
+        total = sum(not e["in_bin"] for e in db.entries) if db is not None else len(self.model.entries)
+        ranked = sorted((n, u) for u, n in counts.items() if n >= 2)[::-1]
+        big = frozenset(u for _n, u in ranked[:max(1, min(6, total // 12))])
+        if big == self.big:
+            return
+        self.big = big
+        self._glide_next = glide and self.isVisible()
+        self.schedule()
+
+    def _sections(self, cols):
+        """[(section, heading, [rows])] for the cards to show."""
+        v, entries = self.vault, self.model.entries
+        rows = {e["uuid"]: i for i, e in enumerate(entries)}
+        everything = list(range(len(entries)))
+        if not entries or v.search.text().strip():
+            return [("all", "", everything)]
+        sections = []
+        # (the pinned entries are the pins above the cards: not again here, nor in Recent)
+        seen = {rows[e["uuid"]] for e in getattr(v, "pinned_entries", []) if e["uuid"] in rows}
+        recent, room = [], cols
+        for e in v._entries_for(v._saved_uuids("recent_entries")):
+            row = rows.get(e["uuid"])
+            if row is None or row in seen:
+                continue
+            span = self.span(entries[row], cols)
+            if span > room:
+                break
+            recent.append(row)
+            room -= span
+        if recent:
+            sections.append(("recent", "Recent", recent))
+        # The folders in this one as stacks (open ones show their entries just below), then the
+        # entries kept in this folder itself
+        folder = v.folder
+        subs = [] if folder in (FAVOURITES, NOTES) or v.db is None else sorted(
+            (f for f in v.db.folders if f["parent"] == folder and f["id"] != v.db.bin_id), key=folder_sort_key)
+        self._open = set(v._saved_uuids("open_stacks"))
+        self._stack_rows = {}
+        if subs:
+            for f in v.db.folders:  # (every folder: open ones show the folders inside them too)
+                self._stack_rows[f["id"]] = [i for i, e in enumerate(entries) if f["id"] in e["folder_ids"]]
+            self._subfolders = {}
+            for f in folders_in_order(v.db.folders, v.db.bin_id):
+                if f["id"] != v.db.bin_id:
+                    self._subfolders.setdefault(f["parent"], []).append(f)
+            sections.append(("folders", "Folders", subs))
+            everything = [i for i, e in enumerate(entries) if e["folder_id"] == folder]
+            if everything or (self._dragging and v.db is not None and v.db.writable):  # (dragging: room to drop)
+                sections.append(("all", "Not in a folder" if folder is None else v.list_title.text(), everything))
+        elif sections:
+            sections.append(("all", v.list_title.text() or "All entries", everything))
+        else:
+            sections.append(("all", "", everything))
+        return sections
+
+    def toggle_stack(self, folder_id):
+        self.set_stack_open(folder_id, folder_id not in self.vault._saved_uuids("open_stacks"))
+
+    def set_stack_open(self, folder_id, on):
+        """Opens a folder's stack in place (its entries just below, the cards under it gliding down) or
+        closes it. Which stacks are open is remembered for the database (folder ids only)."""
+        ids = [i for i in self.vault._saved_uuids("open_stacks") if i != folder_id] + ([folder_id] if on else [])
+        if set(ids) == set(self.vault._saved_uuids("open_stacks")):
+            return
+        self.vault._save_uuids("open_stacks", ids)
+        self._glide_next = self.isVisible()
+        self.relayout()
+
+    def reveal(self, uuid):
+        """A pinned entry, found where it lives: the folders down to it opened in place, its card there
+        opened, and the view gliding to it. Outside the folder shown (or while searching): from All
+        entries."""
+        v = self.vault
+        e = next((e for e in v.db.entries if e["uuid"] == uuid), None) if v.db is not None else None
+        if e is None or e["in_bin"]:
+            return False
+        inside = v.folder is None or v.folder == e["folder_id"] or v.folder in e["folder_ids"]
+        if not inside or v.search.text().strip():
+            self.window().show_entry(uuid)  # (All entries, the search cleared)
+        parent = {f["id"]: f["parent"] for f in v.db.folders}
+        chain, f = [], e["folder_id"]
+        while f is not None and f != v.folder:
+            chain.append(f)
+            f = parent.get(f)
+        if chain:
+            saved = v._saved_uuids("open_stacks")
+            v._save_uuids("open_stacks", saved + [c for c in chain if c not in saved])
+        section = f"folder:{e['folder_id']}" if chain else "all"
+        row = next((r for r, x in enumerate(self.model.entries) if x["uuid"] == uuid), None)
+        if row is None:
+            return False
+        v.table.selectRow(row)  # (first: choosing it closes any other opened card)
+        self.opened = (section, uuid)
+        self._glide_next = self.isVisible()
+        self.relayout()
+        i = self._opened_slot()
+        if i is None:
+            self.opened = None
+            return False
+        self.focus_slot = i
+        bar = self.verticalScrollBar()
+        self._glide_to(self.slots[i][2].top() - round(34 * self.k()), 420, QEasingCurve.InOutCubic)
+        self.viewport().update()
+        return True
+
+    # ---- dropping cards on folders
+
+    def _drop_target(self, pos):
+        """(folder id or None for the top, its QRectF in the content) for cards dropped at pos: a folder's
+        stack, an open folder (the deepest one at pos), or the entries not in a folder (to the folder
+        shown); None where nothing takes them (Recent, the gaps, a search, Favourites or Notes)."""
+        v = self.vault
+        if v.db is None or not v.db.writable or v.search.text().strip() or v.folder in (FAVOURITES, NOTES):
+            return None
+        at = QPointF(pos) + QPointF(0, self.verticalScrollBar().value())
+        for f, rect in self.stacks:
+            if rect.contains(at):
+                return f["id"], rect
+        for f, rect in reversed(self.panels):  # (an inner folder's card is listed after the one it's in)
+            if rect.contains(at):
+                return f["id"], rect
+        loose = [rect for section, _row, rect, _span in self.slots if section == "all"]
+        heading = next((rect for _t, rect, section in self.headings if section == "all"), None)
+        if self._zone is not None:
+            loose = loose + [self._zone]
+        if loose or heading is not None:
+            area = QRectF(heading if heading is not None else loose[0])
+            for rect in loose:
+                area = area.united(rect)
+            if heading is None and not self.stacks:  # (only these entries: the whole view takes them)
+                area = area.united(QRectF(0, 0, self.viewport().width(), max(self.height_, self.viewport().height())))
+            if area.contains(at):
+                return v.folder, area.adjusted(-4, -2, 4, 4)
+        return None
+
+    def _set_dragging(self, on):
+        if on != self._dragging:
+            self._dragging = on
+            self.relayout()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(ENTRY_MIME):
+            event.acceptProposedAction()
+            self._set_dragging(True)
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        pos = event.position().toPoint()
+        self._drag_y = pos.y()
+        edge = round(40 * self.k())
+        if pos.y() < edge or pos.y() > self.viewport().height() - edge:
+            if not self.drag_scroll.isActive():
+                self.drag_scroll.start()
+        else:
+            self.drag_scroll.stop()
+        target = self._drop_target(pos)
+        if target != self._drop:
+            self._drop = target
+            self.viewport().update()
+        if target is None:
+            event.ignore()
+        else:
+            event.setDropAction(Qt.CopyAction)  # (Copy, so Qt removes nothing itself)
+            event.accept()
+
+    def _drag_scroll(self):
+        edge = round(40 * self.k())
+        bar = self.verticalScrollBar()
+        if self._drag_y < edge:
+            bar.setValue(bar.value() - round(14 * self.k()))
+        elif self._drag_y > self.viewport().height() - edge:
+            bar.setValue(bar.value() + round(14 * self.k()))
+        else:
+            self.drag_scroll.stop()
+
+    def dragLeaveEvent(self, event):
+        self.drag_scroll.stop()
+        self._drop = None
+        self._set_dragging(False)
+        self.viewport().update()
+
+    def dropEvent(self, event):
+        self.drag_scroll.stop()
+        target = self._drop_target(event.position().toPoint())
+        self._drop = None
+        self._set_dragging(False)
+        self.viewport().update()
+        if target is None:
+            event.ignore()
+            return
+        event.setDropAction(Qt.CopyAction)
+        event.accept()
+        uuids = [u for u in bytes(event.mimeData().data(ENTRY_MIME)).decode().split(",") if u]
+        folder = target[0]
+        QTimer.singleShot(0, lambda: self.vault._on_entries_dropped(uuids, folder))
+
+    def _glide_to(self, value, duration, curve):
+        bar = self.verticalScrollBar()
+        value = int(min(max(value, 0), bar.maximum()))
+        self._wheel_target = value
+        self.scroller.stop()
+        self.scroller.setDuration(duration)
+        self.scroller.setEasingCurve(curve)
+        self.scroller.setStartValue(bar.value())
+        self.scroller.setEndValue(value)
+        self.scroller.start()
+
+    def _wheel(self, event):
+        """A mouse wheel's notch glides the cards about a card's height (more notches while gliding go
+        further); a touchpad's small steps follow the fingers exactly."""
+        bar = self.verticalScrollBar()
+        delta = event.angleDelta().y()
+        if not delta:
+            return
+        if delta % 120 or not event.pixelDelta().isNull():  # a touchpad (or a free-spinning wheel)
+            self.scroller.stop()
+            step = event.pixelDelta().y() or delta
+            bar.setValue(bar.value() - step)
+            return
+        gliding = self.scroller.state() == QAbstractAnimation.Running and self._wheel_target is not None
+        start = self._wheel_target if gliding else bar.value()
+        self._glide_to(start - delta / 120 * round(100 * self.k()), 260, QEasingCurve.OutCubic)
+
+    def _back_target(self):
+        """(folder id or None, its name) one level up, when inside a folder with no search; else None."""
+        v = self.vault
+        if v.folder is None or v.db is None or v.search.text().strip():
+            return None
+        record = next((f for f in v.db.folders if f["id"] == v.folder), None)
+        parent = record["parent"] if record else None
+        name = next((f["name"] for f in v.db.folders if f["id"] == parent), None) if parent else None
+        return parent, name or "All entries"
+
+    def _back_at(self, pos):
+        if not getattr(self, "back", None):
+            return None
+        rect, _target, name = self.back
+        k = self.k()
+        font = QFont(self.vault.delegate.small)
+        font.setPixelSize(round(13 * k))
+        w = QFontMetrics(font).horizontalAdvance(name) + round(34 * k)
+        box = QRectF(rect.x(), rect.y() - self.verticalScrollBar().value(), w, rect.height())
+        return ("back", box) if box.contains(QPointF(pos)) else None
+
+    def go_back(self):
+        """Up a level: the parent folder (or All entries) in the sidebar."""
+        if not getattr(self, "back", None):
+            return
+        target = self.back[1]
+        item = next((it for it in self._tree_items() if it.data(0, Qt.UserRole) == target), None)
+        if item is not None:
+            self.vault.tree.setCurrentItem(item)
+
+    def _close_at(self, pos):
+        top = self.verticalScrollBar().value()
+        return next((("close", f["id"]) for f, rect in self.panels
+                     if self._panel_head(rect.translated(0, -top)).contains(QPointF(pos))), None)
+
+    def _stack_at(self, pos):
+        top = self.verticalScrollBar().value()
+        return next((("stack", j) for j, (_f, rect) in enumerate(self.stacks)
+                     if rect.translated(0, -top).contains(QPointF(pos))), None)
+
+    def span(self, e, cols):
+        return 2 if cols >= 3 and e["uuid"] in self.big else 1
+
+    def _item_span(self, item, cols, section=None):
+        if isinstance(item, dict):  # a folder: an open one takes the whole width
+            return cols if item["id"] in self._open else 1
+        if self.opened is not None and self.opened == (section, self.model.entries[item]["uuid"]):
+            return cols  # an opened card: the whole width too
+        return self.span(self.model.entries[item], cols)
+
+    def detail_height(self):
+        """The room an opened card gives the entry's details, under its own top."""
+        return round(280 * self.k())
+
+    def _opened_slot(self):
+        if self.opened is None:
+            return None
+        return next((i for i, (section, row, _r, _s) in enumerate(self.slots)
+                     if (section, self.model.entries[row]["uuid"]) == self.opened), None)
+
+    def set_opened(self, key):
+        """Opens the card (section, uuid) to show its details, or closes the one open (None)."""
+        if key == self.opened:
+            return
+        self.opened = key
+        self._glide_next = True
+        self.relayout()
+
+    def _place_details(self):
+        """The details panel sits inside the opened card, under its top (hidden while cards glide)."""
+        host = self.vault.details
+        if host.parent() is not self.viewport():
+            return
+        i = self._opened_slot()
+        if i is None or self._t < 1.0:
+            host.hide()
+            return
+        r = self._rect_at(i)
+        k = self.k()
+        pad = round(6 * k)
+        top = r.y() + self.card_height() - round(10 * k)
+        host.setGeometry(QRect(int(r.x() + pad), int(top), int(r.width() - 2 * pad), int(r.bottom() - pad - top)))
+        host.show()
+        host.raise_()
+
+    def _grid(self, items, section, x0, width, cols, y):
+        """Places cards and folders in rows from y, double-width cards where they fit (a gap one leaves is
+        filled with the next single card; folders keep their order). An open folder grows to the full
+        width with its entries inside, the folders after it carrying on below. Returns the y under the
+        last row."""
+        gap, h = self.GAP, self.card_height()
+        cell = (width - gap * (cols - 1)) / cols
+        pending, col, row = list(items), 0, []
+
+        def end_row(y):  # (every card in a row as tall as its tallest: a long name wraps)
+            tallest = max((rect.height() for rect in row), default=h)
+            for rect in row:
+                rect.setHeight(tallest)
+            row.clear()
+            return y + tallest + gap
+
+        while pending:
+            if isinstance(pending[0], dict):
+                pick = 0 if self._item_span(pending[0], cols) <= cols - col else None
+            else:
+                pick = next((i for i, item in enumerate(pending[:8])
+                             if not isinstance(item, dict) and self._item_span(item, cols, section) <= cols - col), None)
+            if pick is None:  # nothing fits what's left of this row: the next row
+                y, col = end_row(y), 0
+                continue
+            item = pending.pop(pick)
+            if isinstance(item, dict) and item["id"] in self._open:
+                y, col = self._open_folder(item, x0, width, y), 0
+                continue
+            span = self._item_span(item, cols, section)
+            tall = not isinstance(item, dict) and span == cols and self.opened == (section, self.model.entries[item]["uuid"])
+            w = cell * span + gap * (span - 1)
+            extra = 0 if isinstance(item, dict) else self._extra(self.model.entries[item], w, span >= 2)
+            rect = QRectF(x0 + col * (cell + gap), y, w, h + extra + (self.detail_height() if tall else 0))
+            if isinstance(item, dict):  # a folder, as a stack
+                self.stacks.append((item, rect))
+            else:
+                self.slots.append((section, item, rect, span))
+            row.append(rect)
+            col += span
+            if col >= cols:
+                y, col = end_row(y), 0
+        if col:
+            y = end_row(y)
+        return y
+
+    def _open_folder(self, f, x0, width, y):
+        """An open folder: a full-width card with its name at the top and inside it the folders in it (as
+        stacks, which open the same way, inside it) and then its own entries. Returns where the next
+        row starts."""
+        k, gap = self.k(), self.GAP
+        pad = round(12 * k)
+        inner = width - 2 * pad
+        inner_cols = max(1, int((inner + gap) // (round(200 * k) + gap)))
+        items = self._subfolders.get(f["id"], []) + [i for i in self._stack_rows.get(f["id"], [])
+                                                      if self.model.entries[i]["folder_id"] == f["id"]]
+        index = len(self.panels)
+        self.panels.append(None)  # (its place: drawn before the folders opened inside it)
+        start = y + round(58 * k)
+        end = self._grid(items, f"folder:{f['id']}", x0 + pad, inner, inner_cols, start) if items \
+            else start + round(24 * k) + gap
+        bottom = end - gap + pad
+        self.panels[index] = (f, QRectF(x0, y, width, bottom - y))
+        return bottom + gap
+
+    TITLE_LINES = 3  # (a longer name: its last line ends in …)
+
+    def _issue(self, e):
+        """The health mark a card shows (the worst problem Password health found), or None."""
+        health = getattr(self.vault.window(), "health", None)
+        problems = health.problems(e["uuid"]) if health is not None else None
+        return min(problems, key=lambda name: health_order(name)) if problems else None
+
+    def _mark_font(self):
+        font = QFont(self.vault.delegate.small)
+        font.setPixelSize(round(11 * self.k()))
+        return font
+
+    def _title_font(self, big):
+        font = QFont(self.vault.delegate.font)
+        font.setWeight(QFont.DemiBold)
+        font.setPixelSize(round((16 if big else 14) * self.k()))
+        return font
+
+    def title_lines(self, e, card_width, big):
+        """The card's name wrapped to the room beside its tile (less the health mark's, if it has one)."""
+        k = self.k()
+        pad, t = round(12 * k), round((42 if big else 34) * k)
+        width = card_width - 2 * pad - t - round(10 * k)
+        issue = self._issue(e)
+        if issue:
+            width -= QFontMetrics(self._mark_font()).horizontalAdvance(self.MARKS.get(issue, issue)) + round(20 * k)
+        key = (e["title"], int(width), big, k)
+        cache = self.__dict__.setdefault("_lines", {})
+        if key in cache:
+            return cache[key]
+        fm = QFontMetrics(self._title_font(big))
+        lines, line = [], ""
+        for word in e["title"].split():
+            trial = f"{line} {word}" if line else word
+            if fm.horizontalAdvance(trial) <= width:
+                line = trial
+                continue
+            if line:
+                lines.append(line)
+            while fm.horizontalAdvance(word) > width and len(word) > 1:  # (a word too long for a line)
+                cut = max(1, next((n for n in range(len(word), 0, -1) if fm.horizontalAdvance(word[:n]) <= width), 1))
+                lines.append(word[:cut])
+                word = word[cut:]
+            line = word
+        if line or not lines:
+            lines.append(line)
+        if len(lines) > self.TITLE_LINES:
+            rest = " ".join(lines[self.TITLE_LINES - 1:])
+            lines = lines[:self.TITLE_LINES - 1] + [fm.elidedText(rest, Qt.ElideRight, int(width))]
+        if len(cache) > 4000:
+            cache.clear()
+        cache[key] = lines
+        return lines
+
+    def _line_height(self, big):
+        return round((21 if big else 19) * self.k())
+
+    def _extra(self, e, card_width, big):
+        """How much taller a card is for a name on more than one line."""
+        return (len(self.title_lines(e, card_width, big)) - 1) * self._line_height(big)
+
+    def card_height(self):
+        return round(90 * self.k())
+
+    def schedule(self):
+        self.layout_timer.start()
+
+    def _entries_changed(self):
+        self._glide_next = self.isVisible()
+        self.schedule()
+
+    def relayout(self):
+        """Works out every card's place: rows of equal-width cards (as many columns as fit), double-width
+        ones where they fit, filling a gap a double-width card left with the next single one."""
+        k = self.k()
+        gap = self.GAP
+        width = self.viewport().width() - 14  # room for the scrollbar
+        cols = max(1, int((width + gap) // (round(220 * k) + gap)))
+        cell = (width - gap * (cols - 1)) / cols
+        h = self.card_height()
+        old = dict(self._placed) if self._glide_next else {}  # (where each card was, by section and entry)
+        old_stacks = {f["id"]: rect for f, rect in self.stacks} if self._glide_next else {}
+        self.slots, self.headings, self.stacks, self.panels = [], [], [], []
+        self.back = None
+        self._zone = None
+        y = 2.0
+        entries = self.model.entries
+        self.back = self._back_target()
+        if self.back is not None:
+            self.back = (QRectF(2, y, width, round(28 * k)),) + self.back
+            y += round(34 * k)
+        for section, heading, rows in self._sections(cols):
+            if heading:
+                self.headings.append((heading, QRectF(2, y, width, round(26 * k)), section))
+                y += round(30 * k)
+            if section == "all" and not rows:  # dragging, and none outside the folders: a place to drop
+                self._zone = QRectF(2, y, width, h)
+                y += h + gap
+            y = self._grid(rows, section, 2, width, cols, y)
+            y += round(8 * k)
+        self.height_ = y
+        self._placed = {(section, entries[row]["uuid"]): rect for section, row, rect, _span in self.slots}
+        self._grow = {f["id"]: old_stacks[f["id"]] for f, _rect in self.panels if f["id"] in old_stacks}
+        bar = self.verticalScrollBar()
+        bar.setPageStep(self.viewport().height())
+        bar.setRange(0, max(0, int(y - self.viewport().height())))
+        if self.focus_slot is not None and self.focus_slot >= len(self.slots):
+            self.focus_slot = None
+        self.hover = None
+        if old and self._glide_next:
+            self._from = old
+            self.glide.stop()
+            self._t = 0.0
+            self.glide.start()
+        self._glide_next = False
+        if self.opened is not None and self._opened_slot() is None:
+            self.opened = None
+        self._place_details()
+        self.tick.setInterval(1000)
+        if any(e["totp"] for e in entries):
+            self.tick.start()
+        else:
+            self.tick.stop()
+        self._show_current()
+        self.viewport().update()
+
+    def _rect_at(self, i):
+        """Slot i's card in the viewport (while gliding: on its way there)."""
+        section, row, rect, _span = self.slots[i]
+        if self._t < 1.0:
+            start = self._from.get((section, self.model.entries[row]["uuid"]))
+            if start is not None:
+                t = self._t
+                rect = QRectF(start.x() + (rect.x() - start.x()) * t, start.y() + (rect.y() - start.y()) * t,
+                              start.width() + (rect.width() - start.width()) * t,
+                              start.height() + (rect.height() - start.height()) * t)
+        return rect.translated(0, -self.verticalScrollBar().value())
+
+    def _glided(self, t):
+        self._t = t
+        self.viewport().update()
+        if t >= 1.0:
+            self._place_details()
+
+    def _tick(self):
+        if self.isVisible():
+            self.viewport().update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.relayout()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.relayout()
+
+    # ---- the parts of a card
+
+    def parts(self, i, rect=None):
+        """{part: QRectF} of slot i's card: tile, title, user, mark, buttons (username, password, url)
+        and the 2FA code."""
+        section, row, _, span = self.slots[i]
+        e = self.model.entries[row]
+        r = rect or self._rect_at(i)
+        big = span >= 2
+        lines = self.title_lines(e, r.width(), big)
+        if self.opened == (section, e["uuid"]):  # an opened card: its top (the details fill the rest)
+            top = self.card_height() + (len(lines) - 1) * self._line_height(big)
+            r = QRectF(r.x(), r.y(), r.width(), min(r.height(), top))
+        k = self.k()
+        pad = round(12 * k)
+        t = round((42 if big else 34) * k)
+        out = {"tile": QRectF(r.x() + pad, r.y() + pad, t, t)}
+        text_x = r.x() + pad + t + round(10 * k)
+        line_h = self._line_height(big)
+        out["title"] = QRectF(text_x, r.y() + pad - 1 + (round(20 * k) - line_h) / 2, r.right() - pad - text_x,
+                              line_h * len(lines))
+        out["user"] = QRectF(text_x, out["title"].bottom() - (round(20 * k) - line_h) / 2, r.right() - pad - text_x,
+                             round(18 * k))
+        bh = round(26 * k)
+        bottom = r.bottom() - pad + 2 - bh
+        x = (text_x if big else r.x() + pad) - 4  # (under the name on a double-width card: its tile is bigger)
+        for field in ("username", "password", "url"):
+            if e[field]:
+                out[field] = QRectF(x, bottom, round(30 * k), bh)
+                x += round(32 * k)
+        if e["totp"]:
+            w = round(92 * k)
+            out["totp"] = QRectF(r.right() - pad - w + 4, bottom, w, bh)
+        out["meta"] = QRectF(r.x() + pad, bottom, r.width() - 2 * pad - (out["totp"].width() if "totp" in out else 0), bh)
+        return out
+
+    def _part_at(self, pos):
+        for i in range(len(self.slots) - 1, -1, -1):
+            rect = self._rect_at(i)
+            if rect.contains(QPointF(pos)):
+                parts = self.parts(i, rect)
+                show_buttons = self._buttons_shown(i)
+                for part in ("totp", "username", "password", "url"):
+                    if part in parts and parts[part].contains(QPointF(pos)) and (part == "totp" or show_buttons):
+                        return i, part
+                return i, "card"
+        return None
+
+    def _buttons_shown(self, i):
+        return (self.hover is not None and self.hover[0] == i) or self.slots[i][3] >= 2
+
+    # ---- drawing
+
+    def paintEvent(self, event):
+        p = QPainter(self.viewport())
+        p.setRenderHint(QPainter.Antialiasing)
+        k = self.k()
+        dark = isDarkTheme()
+        d = self.vault.delegate
+        clip = QRectF(event.rect())
+        top = self.verticalScrollBar().value()
+        heading_font = getFont(round(12 * k))
+        heading_font.setPixelSize(round(12 * k))
+        p.setFont(heading_font)
+        if self.back is not None:
+            rect, _target, name = self.back
+            r = rect.translated(0, -top)
+            box = self._back_at(QPoint(int(r.x() + 2), int(r.center().y())))
+            if box and r.intersects(clip):
+                b = box[1]
+                accent = QColor(themeColor())
+                if self.hover and self.hover[0] == "back":
+                    fill = QColor(accent)
+                    fill.setAlpha(40 if dark else 22)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(fill)
+                    p.drawRoundedRect(b, b.height() / 2, b.height() / 2)
+                a = round(14 * k)
+                color = accent.lighter(130) if dark else accent.darker(110)
+                FIF.LEFT_ARROW.icon(color=color).paint(p, QRect(int(b.x() + round(9 * k)), int(b.center().y() - a / 2), a, a))
+                back_font = QFont(d.small)
+                back_font.setPixelSize(round(13 * k))
+                back_font.setWeight(QFont.DemiBold)
+                p.setFont(back_font)
+                p.setPen(color)
+                p.drawText(b.adjusted(round(28 * k), 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, name)
+                p.setFont(heading_font)
+        for text, rect, _section in self.headings:
+            r = rect.translated(0, -top)
+            if r.intersects(clip):
+                p.setPen(d.muted)
+                p.drawText(r.adjusted(4, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, text)
+        for f, rect in self.panels:
+            start = self._grow.get(f["id"]) if self._t < 1 else None
+            if start is not None:  # just opened: growing from where its stack was
+                t = self._t
+                rect = QRectF(start.x() + (rect.x() - start.x()) * t, start.y() + (rect.y() - start.y()) * t,
+                              start.width() + (rect.width() - start.width()) * t,
+                              start.height() + (rect.height() - start.height()) * t)
+            r = rect.translated(0, -top)
+            if r.intersects(clip):
+                self._paint_panel(p, f, r, dark)
+        for j, (f, rect) in enumerate(self.stacks):
+            r = rect.translated(0, -top)
+            if r.intersects(clip):
+                self._paint_stack(p, j, f, r, dark)
+        current = self.selection.currentIndex().row() if self.selection.currentIndex().isValid() else -1
+        title_font = QFont(d.font)
+        title_font.setWeight(QFont.DemiBold)
+        mono = QFont(d.mono)
+        mono.setPixelSize(round(15 * k))
+        health = getattr(self.vault.window(), "health", None)
+        for i in range(len(self.slots)):
+            rect = self._rect_at(i)
+            if not rect.intersects(clip):
+                continue
+            section, row, _, _span = self.slots[i]
+            if row >= len(self.model.entries):
+                continue
+            e = self.model.entries[row]
+            opacity = self._t if self._from and (section, e["uuid"]) not in self._from else 1.0
+            p.setOpacity(opacity)
+            self._paint_card(p, i, rect, e, row == current, dark, title_font, mono, health)
+        p.setOpacity(1.0)
+        if self._zone is not None:  # the empty place for entries taken out of their folders
+            r = self._zone.translated(0, -top)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(d.muted, 1, Qt.DashLine))
+            p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+            p.setPen(d.muted)
+            p.drawText(r, Qt.AlignCenter, "Drop here to take it out of its folder")
+        if self._drop is not None:  # where the dragged cards would go
+            r = self._drop[1].translated(0, -top).adjusted(-1, -1, 1, 1)
+            accent = QColor(themeColor())
+            fill = QColor(accent)
+            fill.setAlpha(36 if dark else 24)
+            p.setBrush(fill)
+            p.setPen(QPen(accent, 2, Qt.DashLine))
+            p.drawRoundedRect(r, 13, 13)
+        if not self.slots and not self.stacks:
+            p.setPen(d.muted)
+            p.drawText(self.viewport().rect(), Qt.AlignCenter, "No entries here")
+
+    def _paint_card(self, p, i, rect, e, selected, dark, title_font, mono, health):
+        d = self.vault.delegate
+        k = self.k()
+        hovered = self.hover is not None and self.hover[0] == i
+        brand = brand_color(e, self.model.icons)
+        r = rect.adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 12) if dark else QColor(255, 255, 255, 215))
+        p.drawRoundedRect(r, 12, 12)
+        if brand is not None:
+            tint = QColor(brand)
+            tint.setAlpha((44 if dark else 30) + (14 if hovered else 0))
+            p.setBrush(tint)
+            p.drawRoundedRect(r, 12, 12)
+            edge = QColor(brand)
+            edge.setAlpha(110 if dark else 90)
+        else:
+            if hovered:
+                p.setBrush(QColor(255, 255, 255, 10) if dark else QColor(0, 0, 0, 8))
+                p.drawRoundedRect(r, 12, 12)
+            edge = QColor(255, 255, 255, 30) if dark else QColor(0, 0, 0, 30)
+        if selected:
+            p.setPen(QPen(QColor(themeColor()), 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+        else:
+            p.setPen(QPen(edge, 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(r, 12, 12)
+        parts = self.parts(i, rect)
+        draw_entry_tile(p, parts["tile"].toRect(), e, self.model.icons)
+        dim = e["expired"] or self.model.is_dimmed_backup(e)
+        big = self.slots[i][3] >= 2
+        font = QFont(title_font)
+        font.setPixelSize(round((16 if big else 14) * k))
+        p.setFont(font)
+        # A mark for a problem Password health found
+        issue = self._issue(e)
+        title_rect = parts["title"]
+        if issue:
+            mark_font = QFont(d.small)
+            mark_font.setPixelSize(round(11 * k))
+            text = self.MARKS.get(issue, issue)
+            mw = QFontMetrics(mark_font).horizontalAdvance(text) + round(14 * k)
+            mark = QRectF(rect.right() - round(10 * k) - mw, rect.y() + round(10 * k), mw, round(18 * k))
+            color = QColor("#d13438" if issue in ("weak", "empty", "expired") else "#c27c00" if issue == "reused"
+                           else ("#8a9199" if dark else "#7a828a"))
+            fill = QColor(color)
+            fill.setAlpha(45 if dark else 28)
+            p.setPen(Qt.NoPen)
+            p.setBrush(fill)
+            p.drawRoundedRect(mark, mark.height() / 2, mark.height() / 2)
+            p.setFont(mark_font)
+            p.setPen(color.lighter(150) if dark else color.darker(115))
+            p.drawText(mark, Qt.AlignCenter, text)
+            p.setFont(font)
+            title_rect = title_rect.adjusted(0, 0, -(mw + round(6 * k)), 0)
+        p.setPen(EXPIRED_COLOR if dim else d.text_color)
+        line_h = self._line_height(big)
+        for n, line in enumerate(self.title_lines(e, rect.width(), self.slots[i][3] >= 2)):
+            p.drawText(QRectF(title_rect.x(), title_rect.y() + n * line_h, title_rect.width() + 4, line_h),
+                       Qt.AlignLeft | Qt.AlignVCenter, line)
+        small = QFont(d.small)
+        small.setPixelSize(round(12 * k))
+        p.setFont(small)
+        p.setPen(d.muted)
+        fm = QFontMetrics(small)
+        p.drawText(parts["user"], Qt.AlignLeft | Qt.AlignVCenter,
+                   fm.elidedText(e["username"] or ("Secure note" if e["note"] else ""), Qt.ElideRight, int(parts["user"].width())))
+        # The bottom row: the buttons (on the card under the mouse, and always on a double-width card),
+        # else the website; and the live 2FA code
+        if self._buttons_shown(i):
+            for field, ico in (("username", AppIcon("person")), ("password", AppIcon("key")),
+                               ("url", icon("GLOBE", "LINK"))):
+                if field not in parts:
+                    continue
+                b = parts[field]
+                under = self.hover == (i, field)
+                p.setPen(Qt.NoPen)
+                c = 255 if dark else 0
+                p.setBrush(QColor(c, c, c, (34 if under else 16) if dark else (24 if under else 12)))
+                p.drawRoundedRect(b, 6, 6)
+                s = round(16 * k)
+                box = QRect(int(b.center().x() - s / 2), int(b.center().y() - s / 2), s, s)
+                if d.done == (e["uuid"], field):
+                    FIF.ACCEPT.icon(color=QColor(themeColor())).paint(p, box)
+                else:
+                    (ico.icon() if hasattr(ico, "icon") else ico).paint(p, box)
+        else:
+            host = favicon.site_host(e["url"]) if e["url"] else ""
+            if self.vault.search.text().strip() and e["folder"]:
+                host = e["folder"]
+            p.setPen(d.muted)
+            p.drawText(parts["meta"], Qt.AlignLeft | Qt.AlignVCenter,
+                       fm.elidedText(host, Qt.ElideRight, int(parts["meta"].width())))
+        if "totp" in parts:
+            self._paint_code(p, parts["totp"], e, mono, dark, i)
+
+    def _paint_stack(self, p, j, f, rect, dark):
+        """A folder as a small pile of cards: its icon, name and number of entries, and the icons of the
+        first few. An open one is a single card with an accent edge (its entries are below it)."""
+        d = self.vault.delegate
+        k = self.k()
+        is_open = f["id"] in self._open
+        hovered = self.hover == ("stack", j)
+        rows = self._stack_rows.get(f["id"], [])
+        lift = round(4 * k)
+        front = QRectF(rect) if is_open else QRectF(rect).adjusted(0, 2 * lift, -2 * lift, 0)
+        base = QColor(255, 255, 255, 12) if dark else QColor(255, 255, 255, 215)
+        edge = QColor(255, 255, 255, 34) if dark else QColor(0, 0, 0, 34)
+        if not is_open:  # the cards behind it
+            for n in (2, 1):
+                layer = front.translated(n * lift, -n * lift).adjusted(0.5, 0.5, -0.5, -0.5)
+                p.setBrush(QColor(255, 255, 255, 6 * (3 - n)) if dark else QColor(250, 250, 250, 120 + 40 * (2 - n)))
+                p.setPen(QPen(edge, 1))
+                p.drawRoundedRect(layer, 12, 12)
+        r = front.adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(Qt.NoPen)
+        p.setBrush(base)
+        p.drawRoundedRect(r, 12, 12)
+        if hovered:
+            p.setBrush(QColor(255, 255, 255, 12) if dark else QColor(0, 0, 0, 9))
+            p.drawRoundedRect(r, 12, 12)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(themeColor()), 2) if is_open else QPen(edge, 1))
+        p.drawRoundedRect(r, 12, 12)
+        pad = round(12 * k)
+        t = round(34 * k)
+        tile = QRectF(r.x() + pad, r.y() + pad, t, t)
+        p.setPen(Qt.NoPen)
+        p.setBrush(TILE_COLORS[dark])
+        p.drawRoundedRect(tile, t / 4.2, t / 4.2)
+        own = self.model.icons.folder(f.get("icon") or (48, None)) if self.model.icons else None
+        s = round(t * 0.6)
+        box = QRect(int(tile.x() + (t - s) / 2), int(tile.y() + (t - s) / 2), s, s)
+        (own or FIF.FOLDER.icon(color=QColor(themeColor()))).paint(p, box)
+        text_x = tile.right() + round(10 * k)
+        font = QFont(d.font)
+        font.setWeight(QFont.DemiBold)
+        font.setPixelSize(round(14 * k))
+        p.setFont(font)
+        p.setPen(d.text_color)
+        title = QRectF(text_x, r.y() + pad - 1, r.right() - pad - text_x - round(18 * k), round(20 * k))
+        p.drawText(title, Qt.AlignLeft | Qt.AlignVCenter, QFontMetrics(font).elidedText(f["name"], Qt.ElideRight, int(title.width())))
+        small = QFont(d.small)
+        small.setPixelSize(round(12 * k))
+        p.setFont(small)
+        p.setPen(d.muted)
+        n = len(rows)
+        p.drawText(QRectF(text_x, title.bottom(), title.width(), round(18 * k)), Qt.AlignLeft | Qt.AlignVCenter,
+                   "Empty" if not n else f"{n} {'entry' if n == 1 else 'entries'}")
+        # The first few entries' icons
+        ts = round(20 * k)
+        y = r.bottom() - pad - ts + 2
+        for m, row in enumerate(rows[:3 if r.width() < 260 * k else 5]):
+            draw_entry_tile(p, QRect(int(r.x() + pad + m * (ts + round(5 * k))), int(y), ts, ts),
+                            self.model.entries[row], self.model.icons)
+
+    def _panel_head(self, rect):
+        """The top of an open folder's card (rect: the card in the viewport): a click there closes it."""
+        return QRectF(rect.x(), rect.y(), rect.width(), round(52 * self.k()))
+
+    def _paint_panel(self, p, f, rect, dark):
+        """An open folder: its card grown to the full width, its icon, name, size and Close at the top,
+        its entries inside."""
+        d = self.vault.delegate
+        k = self.k()
+        accent = QColor(themeColor())
+        r = rect.adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 12) if dark else QColor(255, 255, 255, 215))
+        p.drawRoundedRect(r, 14, 14)  # (plain, as its stack was: the outline marks it open)
+        head = self._panel_head(rect)
+        hovered = self.hover == ("close", f["id"])
+        if hovered:
+            p.setBrush(QColor(255, 255, 255, 10) if dark else QColor(0, 0, 0, 7))
+            p.drawRoundedRect(head.adjusted(1, 1, -1, 0), 14, 14)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(accent, 1.5))
+        p.drawRoundedRect(r, 14, 14)
+        pad = round(12 * k)
+        t = round(34 * k)
+        tile = QRectF(r.x() + pad, r.y() + pad, t, t)
+        p.setPen(Qt.NoPen)
+        p.setBrush(TILE_COLORS[dark])
+        p.drawRoundedRect(tile, t / 4.2, t / 4.2)
+        own = self.model.icons.folder(f.get("icon") or (48, None)) if self.model.icons else None
+        s = round(t * 0.6)
+        (own or FIF.FOLDER.icon(color=accent)).paint(p, QRect(int(tile.x() + (t - s) / 2), int(tile.y() + (t - s) / 2), s, s))
+        font = QFont(d.font)
+        font.setWeight(QFont.DemiBold)
+        font.setPixelSize(round(15 * k))
+        p.setFont(font)
+        p.setPen(d.text_color)
+        x = tile.right() + round(10 * k)
+        name_w = QFontMetrics(font).horizontalAdvance(f["name"])
+        p.drawText(QRectF(x, tile.y(), name_w + 2, t), Qt.AlignLeft | Qt.AlignVCenter, f["name"])
+        small = QFont(d.small)
+        small.setPixelSize(round(12 * k))
+        p.setFont(small)
+        p.setPen(d.muted)
+        n = len(self._stack_rows.get(f["id"], []))
+        p.drawText(QRectF(x + name_w + round(10 * k), tile.y(), round(140 * k), t), Qt.AlignLeft | Qt.AlignVCenter,
+                   "Empty" if not n else f"{n} {'entry' if n == 1 else 'entries'}")
+        if not n:
+            p.setPen(d.muted)
+            p.drawText(QRectF(r.x() + pad, head.bottom(), r.width(), round(24 * k)), Qt.AlignLeft | Qt.AlignVCenter,
+                       "Nothing in this folder")
+
+    def _paint_code(self, p, box, e, mono, dark, i):
+        """The 2FA code with a ring that empties as its time runs out (a tick once copied)."""
+        k = self.k()
+        try:
+            value, left = totp.code(e["totp"])
+            period = e["totp"].get("period", 30) or 30
+        except Exception:  # an unreadable secret: nothing to show
+            return
+        if self.hover == (i, "totp"):
+            c = 255 if dark else 0
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(c, c, c, 22 if dark else 14))
+            p.drawRoundedRect(box, 6, 6)
+        ring = QRectF(box.x() + 5 * k, box.center().y() - 7 * k, 14 * k, 14 * k)
+        accent = QColor(themeColor())
+        low = left <= 5
+        track = QColor(accent)
+        track.setAlpha(50)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(track, 2.5 * k))
+        p.drawEllipse(ring)
+        p.setPen(QPen(QColor("#d13438") if low else accent, 2.5 * k))
+        p.drawArc(ring, 90 * 16, int(360 * 16 * left / period))
+        p.setFont(mono)
+        p.setPen(self.vault.delegate.text_color)
+        if self.vault.delegate.done == (e["uuid"], "totp"):
+            p.setPen(accent)
+            value = "Copied"
+        elif len(value) == 6:
+            value = f"{value[:3]} {value[3:]}"
+        p.drawText(box.adjusted(24 * k, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, value)
+
+    # ---- selection, mouse and keyboard
+
+    def _current_changed(self, current, _previous):
+        if self.opened is not None and (not current.isValid() or self.model.entries[current.row()]["uuid"] != self.opened[1]):
+            self.set_opened(None)
+        if self.focus_slot is not None and (self.focus_slot >= len(self.slots)
+                                            or self.slots[self.focus_slot][1] != current.row()):
+            self.focus_slot = None
+        self._show_current()
+        self.viewport().update()
+
+    def _current_slot(self):
+        index = self.selection.currentIndex()
+        if not index.isValid():
+            return None
+        if self.focus_slot is not None and self.focus_slot < len(self.slots) and self.slots[self.focus_slot][1] == index.row():
+            return self.focus_slot
+        # An entry can show in two sections: one already on screen, else its card among all the entries
+        mine = [i for i in range(len(self.slots)) if self.slots[i][1] == index.row()]
+        top, bottom = self.verticalScrollBar().value(), self.verticalScrollBar().value() + self.viewport().height()
+        return next((i for i in mine if self.slots[i][2].top() >= top and self.slots[i][2].bottom() <= bottom),
+                    mine[-1] if mine else None)
+
+    def _show_current(self):
+        """Scrolls the selected entry's card into view."""
+        i = self._current_slot()
+        if i is None or not self.isVisible():
+            return
+        rect = self.slots[i][2]
+        bar = self.verticalScrollBar()
+        if rect.height() + 8 > self.viewport().height():
+            rect = QRectF(rect.x(), rect.y(), rect.width(), self.viewport().height() - 8)
+        if rect.top() - 4 < bar.value():
+            bar.setValue(int(rect.top() - 4 - (30 * self.k() if rect.top() < 60 else 0)))
+        elif rect.bottom() + 4 > bar.value() + self.viewport().height():
+            bar.setValue(int(rect.bottom() + 4 - self.viewport().height()))
+
+    def _select(self, i):
+        self.focus_slot = i
+        self.vault.table.selectRow(self.slots[i][1])
+        self._show_current()
+        self.viewport().update()
+
+    def mouseMoveEvent(self, event):  # (QAbstractScrollArea forwards the viewport's)
+        pos = event.position().toPoint()
+        if self._press and event.buttons() & Qt.LeftButton and self.model.draggable:
+            start, i = self._press
+            if (pos - start).manhattanLength() >= QApplication.startDragDistance():
+                self._press = None
+                self._drag(i)
+                return
+        hover = self._part_at(pos) or self._stack_at(pos) or self._close_at(pos) or self._back_at(pos)
+        if hover != self.hover:
+            self.hover = hover
+            self.viewport().setCursor(Qt.PointingHandCursor if hover and hover[1] != "card" else Qt.ArrowCursor)
+            self.viewport().update()
+
+    def mousePressEvent(self, event):
+        pos = event.position().toPoint()
+        hit = self._part_at(pos)
+        self.setFocus(Qt.MouseFocusReason)
+        if hit is None:
+            if self._back_at(pos) and event.button() == Qt.LeftButton:
+                self.go_back()
+                return
+            close = self._close_at(pos)
+            if close and event.button() == Qt.LeftButton:
+                self.set_stack_open(close[1], False)
+                return
+            stack = self._stack_at(pos)
+            if stack and event.button() == Qt.LeftButton:
+                folder_id = self.stacks[stack[1]][0]["id"]
+                self.toggle_stack(folder_id)
+            return
+        i, part = hit
+        self._select(i)
+        if event.button() != Qt.LeftButton:
+            return
+        e = self.model.entries[self.slots[i][1]]
+        if part == "url":
+            self.vault.open_url()
+        elif part in ("username", "password", "totp"):
+            self.vault._copy_field(e, part)
+        else:
+            self._press = (pos, i)
+
+    def mouseReleaseEvent(self, event):
+        press, self._press = self._press, None
+        if press is not None and event.button() == Qt.LeftButton and press[1] < len(self.slots):
+            section, row, _r, _s = self.slots[press[1]]
+            key = (section, self.model.entries[row]["uuid"])
+            self.set_opened(None if self.opened == key else key)
+
+    def mouseDoubleClickEvent(self, event):
+        pos = event.position().toPoint()
+        if self._stack_at(pos) or self._close_at(pos) or self._back_at(pos):
+            self.mousePressEvent(event)  # (two quick clicks on a folder: opened, then closed again)
+            return
+        hit = self._part_at(pos)
+        if hit and hit[1] == "card":
+            self.vault._on_double_click(self.model.index(self.slots[hit[0]][1], 0))
+
+    def _tree_items(self):
+        it = QTreeWidgetItemIterator(self.vault.tree)
+        while it.value():
+            yield it.value()
+            it += 1
+
+    def contextMenuEvent(self, event):
+        hit = self._part_at(event.pos())
+        if hit:
+            self._select(hit[0])
+        index = self.model.index(self.slots[hit[0]][1], 0) if hit else QModelIndex()
+        self.vault._context_menu(event.pos(), index=index, at=event.globalPos())
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Leave and self.hover is not None:
+            self.hover = None
+            self.viewport().update()
+        if event.type() == QEvent.ToolTip:
+            hit = self._part_at(event.pos())
+            tips = {"username": "Copy username (Ctrl+B)", "password": "Copy password (Ctrl+C)",
+                    "url": "Open website (Ctrl+U)", "totp": "Copy 2FA code (Ctrl+T)"}
+            stack = None if hit else self._stack_at(event.pos())
+            close = None if hit or stack else self._close_at(event.pos())
+            if stack or close:
+                name = self.stacks[stack[1]][0]["name"] if stack else next(f["name"] for f, _r in self.panels if f["id"] == close[1])
+                QToolTip.showText(event.globalPos(), f"{name}\n" + ("Click to close it" if close else "Click to open it here"),
+                                  self.viewport())
+                return True
+            if hit and hit[1] in tips:
+                QToolTip.showText(event.globalPos(), tips[hit[1]], self.viewport())
+            elif hit:
+                e = self.model.entries[self.slots[hit[0]][1]]
+                health = getattr(self.vault.window(), "health", None)
+                problems = health.problems(e["uuid"]) if health is not None else None
+                QToolTip.showText(event.globalPos(), "\n".join([e["title"]] + list((problems or {}).values())),
+                                  self.viewport())
+            else:
+                QToolTip.hideText()
+            return True
+        return super().viewportEvent(event)
+
+    def _drag(self, i):
+        from PySide6.QtGui import QDrag
+        row = self.slots[i][1]
+        drag = QDrag(self)
+        drag.setMimeData(self.model.mimeData([self.model.index(row, 0)]))
+        picture = self.viewport().grab(self._rect_at(i).toRect())
+        drag.setPixmap(picture)
+        drag.setHotSpot(QPoint(picture.width() // 2, picture.height() // 2))
+        drag.exec(Qt.CopyAction)
+        self._set_dragging(False)  # (dropped elsewhere, or let go)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if not self.slots:
+            return super().keyPressEvent(event)
+        i = self._current_slot()
+        if key == Qt.Key_Escape and self.opened is not None:
+            self.set_opened(None)
+            return
+        if key == Qt.Key_Space and i is not None:  # Space opens the card (or closes it), as a click does
+            section, row, _r, _s = self.slots[i]
+            k = (section, self.model.entries[row]["uuid"])
+            self.set_opened(None if self.opened == k else k)
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter) and i is not None:
+            e = self.model.entries[self.slots[i][1]]
+            if e["password"]:  # Enter copies the password (as a double-click does)
+                self.vault._on_double_click(self.model.index(self.slots[i][1], 0))
+            else:
+                self.vault.edit_entry()
+            return
+        moves = {Qt.Key_Left: -1, Qt.Key_Right: 1}
+        if key in moves:
+            self._select(min(max((i if i is not None else -1) + moves[key], 0), len(self.slots) - 1))
+        elif key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_PageUp, Qt.Key_PageDown):
+            if i is None:
+                return self._select(0)
+            here = self.slots[i][2]
+            down = key in (Qt.Key_Down, Qt.Key_PageDown)
+            distance = self.viewport().height() * 0.8 if key in (Qt.Key_PageUp, Qt.Key_PageDown) else 1
+            target_y = here.center().y() + (distance if down else -distance)
+            rows = [j for j, (_s, _r, rect, _n) in enumerate(self.slots)
+                    if (rect.top() > here.top() if down else rect.top() < here.top())]
+            if not rows:
+                return
+            # the nearest row in that direction (at least `distance` away for Page Up/Down), then the card
+            # closest to this one's middle
+            row_tops = sorted({self.slots[j][2].top() for j in rows}, reverse=not down)
+            want = next((t for t in row_tops if (t >= target_y - here.height() / 2 if down else t <= target_y)),
+                        row_tops[-1]) if distance > 1 else row_tops[0]
+            same_row = [j for j in rows if self.slots[j][2].top() == want]
+            self._select(min(same_row, key=lambda j: abs(self.slots[j][2].center().x() - here.center().x())))
+        elif key == Qt.Key_Home:
+            self._select(0)
+        elif key == Qt.Key_End:
+            self._select(len(self.slots) - 1)
+        else:
+            super().keyPressEvent(event)
+
+
+def health_order(issue):
+    return health.ISSUES.get(issue, ("", 9))[1]
+
+
+
+def folder_sort_key(f, bin_id=None):
+    """A to Z, case aside and numbers by value (Folder 2 before Folder 10); the Recycle Bin last."""
+    name = f["name"].casefold()
+    return (f["id"] == bin_id, [(0, int(part), "") if part.isdigit() else (1, 0, part)
+                                for part in re.split(r"(\d+)", name) if part])
+
+
+def folders_in_order(folders, bin_id=None):
+    """The folders as the sidebar shows them: each level A to Z, a folder's own folders under it."""
+    children = {}
+    for f in folders:
+        children.setdefault(f["parent"], []).append(f)
+    out = []
+
+    def walk(parent):
+        for f in sorted(children.get(parent, []), key=lambda f: folder_sort_key(f, bin_id)):
+            out.append(f)
+            walk(f["id"])
+    walk(None)
+    known = {f["id"] for f in out}
+    return out + [f for f in folders if f["id"] not in known]  # (any whose folder is missing: as they were)
+
+
 class CellDoubleClick(QObject):
     """Calls `callback(index)` when a cell in `view` is double-clicked.
 
@@ -2094,8 +3363,19 @@ class NotesPanel(QWidget):
         self.pages.setVisible(below)
         self.set_entry(self.entry)
 
+    tab_key = "details_tab"  # (in an opened card: "card_tab", its own choice, the fields to start with)
+
+    def use_tab_key(self, key, default):
+        """Which saved tab to follow: the strip below the list's, or an opened card's."""
+        self.tab_key = key
+        tab = setting(key, default)
+        self.tabs.blockSignals(True)
+        self.tabs.setCurrentItem(tab if tab in self.tabs.items else default)
+        self.tabs.blockSignals(False)
+        self._show_tab()
+
     def _tab_chosen(self, key):
-        settings.setValue("details_tab", key)  # the same tab for the next entry, and next time
+        settings.setValue(self.tab_key, key)  # the same tab for the next entry, and next time
         self._show_tab()
 
     def _show_tab(self):
@@ -2531,7 +3811,8 @@ class VaultView(QWidget):
 
         # Entries chosen with "Show in toolbar", above the list and details
         self.chips = EntryChips()
-        self.chips.picked.connect(lambda uuid: self.window().show_entry(uuid, own_folder=True))
+        self.chips.picked.connect(lambda uuid: self.cards.reveal(uuid) if self.showing_cards()
+                                  else self.window().show_entry(uuid, own_folder=True))
         self.chips.removed.connect(lambda uuid: self.set_in_toolbar(uuid, False))
         self.chips.copy.connect(self._copy_from_chip)
         root.addWidget(self.chips)
@@ -2605,6 +3886,11 @@ class VaultView(QWidget):
         self.sort_btn.clicked.connect(self._sort_menu)
         head.addWidget(self.sort_btn, 0, Qt.AlignVCenter)
         # The details beside the list or below it (remembered); its icon shows the other layout
+        # List or cards (a trial): remembered for each database
+        self.cards_btn = TransparentToolButton(FIF.TILES)
+        self.cards_btn.setToolTip("Show as cards (trial)")
+        self.cards_btn.clicked.connect(lambda: self.set_cards(not self.showing_cards()))
+        head.addWidget(self.cards_btn, 0, Qt.AlignVCenter)
         self.layout_btn = TransparentToolButton(AppIcon("layout_below"))
         self.layout_btn.clicked.connect(lambda: self.set_details_below(not self.below))
         head.addWidget(self.layout_btn, 0, Qt.AlignVCenter)
@@ -2670,30 +3956,41 @@ class VaultView(QWidget):
         self.table.customContextMenuRequested.connect(self._context_menu)
         self._dbl = CellDoubleClick(self.table, self._on_double_click)
         self.tip_timer = QTimer(self, singleShot=True, interval=0, timeout=self._show_button_tip)  # straight away
-        for keys, handler in (("Ctrl+C", self.copy_password), ("Ctrl+B", self.copy_username),
-                              ("Ctrl+U", self.open_url), ("Return", self.edit_entry), ("Enter", self.edit_entry),
-                              ("Ctrl+E", self.edit_entry), ("Delete", self.delete_entry),
-                              ("Ctrl+T", self.copy_totp), ("Ctrl+D", self.duplicate_entry),
-                              ("Ctrl+H", self.show_history),
-                              # Single keys, like the card's buttons (U, P and T no longer jump to entries
-                              # starting with those letters; the other letters still do)
-                              ("U", lambda: self._key_copy("username")), ("P", lambda: self._key_copy("password")),
-                              ("T", lambda: self._key_copy("totp"))):
+        entry_keys = (("Ctrl+C", self.copy_password), ("Ctrl+B", self.copy_username),
+                      ("Ctrl+U", self.open_url), ("Return", self.edit_entry), ("Enter", self.edit_entry),
+                      ("Ctrl+E", self.edit_entry), ("Delete", self.delete_entry),
+                      ("Ctrl+T", self.copy_totp), ("Ctrl+D", self.duplicate_entry),
+                      ("Ctrl+H", self.show_history),
+                      # Single keys, like the card's buttons (U, P and T no longer jump to entries
+                      # starting with those letters; the other letters still do)
+                      ("U", lambda: self._key_copy("username")), ("P", lambda: self._key_copy("password")),
+                      ("T", lambda: self._key_copy("totp")))
+        for keys, handler in entry_keys:
             local_shortcut(keys, self.table, handler)
         self.table.setMinimumHeight(120)
+        # The same entries as cards (the List / Cards switch; remembered for each database). Enter there
+        # copies the password, as a double-click does (CardView.keyPressEvent).
+        self.cards = CardView(self)
+        for keys, handler in entry_keys:
+            if keys not in ("Return", "Enter"):
+                local_shortcut(keys, self.cards, handler)
+        self.entry_views = QStackedWidget()
+        self.entry_views.addWidget(self.table)
+        self.entry_views.addWidget(self.cards)
+        qconfig.themeChanged.connect(self.cards.viewport().update)
 
         self.notes = NotesPanel()
 
         # List text size: Ctrl + mouse wheel, Ctrl+= / Ctrl+- and Ctrl+0 (normal) over the folders,
         # entries and notes, or Settings → List text size. Changes straight away.
         self._wheel_zoom = 0
-        for area in (self.table.viewport(), self.tree.viewport(), self.notes.notes.viewport()):
+        for area in (self.table.viewport(), self.tree.viewport(), self.notes.notes.viewport(), self.cards.viewport()):
             area.installEventFilter(self)
         for keys, step in (("Ctrl+=", 1), ("Ctrl++", 1), ("Ctrl+-", -1)):
             local_shortcut(keys, self, lambda step=step: self.zoom_list_text(step))
         local_shortcut("Ctrl+0", self, lambda: self.set_list_text_size(100))
 
-        right.addWidget(self.table, 1)
+        right.addWidget(self.entry_views, 1)
         list_box = QWidget()
         list_box.setLayout(right)
         list_box.setMinimumWidth(260)
@@ -2769,7 +4066,7 @@ class VaultView(QWidget):
             heading.setToolTip(0, "New folder" if db.writable else "")
             self.tree.addTopLevelItem(heading)
         items = {None: root_item, FAVOURITES: favourites, NOTES: notes}
-        for f in db.folders:
+        for f in folders_in_order(db.folders, db.bin_id):  # (A to Z)
             n = sum(in_folder(e, f["id"]) for e in db.entries)
             item = QTreeWidgetItem([f"{f['name']}  ({n})"])
             item.setData(0, Qt.UserRole, f["id"])
@@ -2787,6 +4084,8 @@ class VaultView(QWidget):
         if not keep_state:  # opening the database: go back to the folder used last time,
             folder = self._remembered_folder(db)  # unless it has since been moved to the Recycle Bin
             select_uuid = select_uuid or setting(self._db_key("last_entry", db), "") or None  # and entry
+            self.set_cards(setting(self._db_key("entry_view", db), "list") == "cards", save=False)
+            self.cards.set_usage(self._use_counts())  # (then kept up to date by mark_used)
             if folder in items and folder != db.bin_id and items[folder].data(0, Qt.UserRole + 1):
                 folder = None
         if folder in items:
@@ -2851,11 +4150,8 @@ class VaultView(QWidget):
             settings.setValue("details_layout", "below" if below else "right")
         # Below, a gap between the list's last row and the divider (the details' panel keeps one after it)
         self.list_layout.setContentsMargins(14, 14, 4, 6 if below else 4)
-        if below:  # each layout keeps its own divider position
-            self.splitter.set_layout(Qt.Vertical, "list_splitter_below", [520, 260])
-        else:
-            self.splitter.set_layout(Qt.Horizontal, "list_splitter", [380, 900])
-        self.notes.set_below(below)
+        self._set_splitter()
+        self.notes.set_below(below or self.showing_cards())
         self.delegate.columns = below
         header = self.table.horizontalHeader()
         header.setVisible(below)
@@ -3001,12 +4297,82 @@ class VaultView(QWidget):
     RECENT_MAX = 10
 
     def mark_used(self, e=None):
-        """Copying from an entry or opening its website puts it first among the recently used."""
+        """Copying from an entry or opening its website puts it first among the recently used, and
+        counts towards its card's size (see _use_counts)."""
         e = e or self.current_entry()
         if e is None or self.db is None:
             return
         uuids = [e["uuid"]] + [u for u in self._saved_uuids("recent_entries") if u != e["uuid"]]
         self._save_uuids("recent_entries", uuids[:self.RECENT_MAX])
+        counts = self._use_counts()
+        counts[e["uuid"]] = counts.get(e["uuid"], 0) + 1
+        settings.setValue(self._db_key("use_counts", self.db), ",".join(f"{u}:{n}" for u, n in counts.items()))
+        self.cards.set_usage(counts, glide=True)  # (a card used enough grows now, not next time)
+
+    def _use_counts(self):
+        """{uuid: times used} on this computer (ids only, like the recent entries). Halved every month,
+        so what you use now counts for more than what you used last year."""
+        if self.db is None:
+            return {}
+        counts = {}
+        for item in str(setting(self._db_key("use_counts", self.db), "")).split(","):
+            u, _, n = item.partition(":")
+            if u and n.isdigit():
+                counts[u] = int(n)
+        month = datetime.now().strftime("%Y-%m")
+        since = setting(self._db_key("use_counts_month", self.db), "")
+        if since != month:
+            if since:
+                counts = {u: n // 2 for u, n in counts.items() if n // 2}
+            settings.setValue(self._db_key("use_counts_month", self.db), month)
+            settings.setValue(self._db_key("use_counts", self.db), ",".join(f"{u}:{n}" for u, n in counts.items()))
+        return counts
+
+    def _set_splitter(self):
+        """Each layout keeps its own divider position (the cards have no divider: the details open in
+        a card)."""
+        if self.showing_cards():
+            return
+        if self.below:
+            self.splitter.set_layout(Qt.Vertical, "list_splitter_below", [520, 260])
+        else:
+            self.splitter.set_layout(Qt.Horizontal, "list_splitter", [380, 900])
+
+    def showing_cards(self):
+        return self.entry_views.currentWidget() is self.cards
+
+    def set_cards(self, on, save=True):
+        """Shows the entries as cards or as the list (remembered for each database)."""
+        had_focus = self.table.hasFocus() or self.cards.hasFocus()
+        changed = on != self.showing_cards()
+        if changed and self.editor is not None and not self.leave_editor():
+            return
+        if changed and on:  # the details leave the side: they open inside a card
+            self.splitter.save_position()
+            if not self.below:
+                self.notes.details_splitter.save_position()
+            self.details.hide()
+            self.details.setParent(self.cards.viewport())
+            self.notes.set_below(True)  # (the short, wide form fits a card)
+            self.notes.use_tab_key("card_tab", "details")
+            self.cards.opened = None
+        self.entry_views.setCurrentWidget(self.cards if on else self.table)
+        if changed and not on:
+            self.splitter.insertWidget(1, self.details)
+            self.notes.set_below(self.below)
+            self.notes.use_tab_key("details_tab", "notes")
+            self.details.show()
+            self._set_splitter()
+        self.layout_btn.setVisible(not on)
+        self.table.setFocusProxy(self.cards if on else None)  # (code that focuses the list focuses the cards)
+        self.cards_btn.setIcon(FIF.MENU if on else FIF.TILES)
+        self.cards_btn.setToolTip("Show as a list" if on else "Show as cards (trial)")
+        if save and self.db is not None:
+            settings.setValue(self._db_key("entry_view", self.db), "cards" if on else "list")
+        if on:
+            self.cards.relayout()
+        if had_focus:
+            (self.cards if on else self.table).setFocus(Qt.OtherFocusReason)
 
     def _show_recent(self):
         """Shows the recently used entries under the empty search box. Only on a click in it: not when
@@ -3088,7 +4454,9 @@ class VaultView(QWidget):
             entries = self._entries_for(self._saved_uuids("toolbar_entries"))
         self.chips.set_entries(entries, self.model.icons)
         self.delegate.pinned = frozenset(e["uuid"] for e in entries)  # the cards' pins
+        self.pinned_entries = entries  # (the card view's Pinned)
         self.table.viewport().update()
+        self.cards.schedule()
 
     def _on_folder(self, item, _previous):
         if item is None or item.data(0, Qt.UserRole) == FOLDERS_HEADING:
@@ -3275,6 +4643,7 @@ class VaultView(QWidget):
         if self.delegate.done == done:
             self.delegate.done = None
             self.table.viewport().update()
+            self.cards.viewport().update()
 
     def zoom_list_text(self, step):
         i = LIST_TEXT_SIZES.index(self._list_text) + step
@@ -3357,6 +4726,7 @@ class VaultView(QWidget):
         self.notes.set_text_scale(k)
         self._scale_header(k)
         self.table.viewport().update()
+        self.cards.schedule()
         self.listTextChanged.emit(size)
 
     def _scroll_gutters(self, *_):
@@ -3475,6 +4845,7 @@ class VaultView(QWidget):
         self.window().copy_secret(value, label, notify=not minimise)
         self.delegate.done = (e["uuid"], field)
         self.table.viewport().update()
+        self.cards.viewport().update()
         QTimer.singleShot(1500, lambda done=self.delegate.done: self._clear_done(done))
         if minimise:
             self._minimise_after_release()
@@ -3528,8 +4899,8 @@ class VaultView(QWidget):
 
     def _open_editor(self, entry=None, folder_id=None, note=False, generate=False):
         """Shows the form in the details pane, beside the list (any other edit is finished first); with
-        the details below the list, in a pop-up instead (the strip is too short for it)."""
-        if self.below:
+        the details below the list, or cards, in a pop-up instead (the strip is too short for it)."""
+        if self.below or self.showing_cards():
             self._open_popup_editor(entry, folder_id, note, generate)
             return
         if not self.leave_editor():
@@ -3881,13 +5252,15 @@ class VaultView(QWidget):
         action.setShortcut(QKeySequence("Ctrl+N"))
         return action
 
-    def _context_menu(self, pos):
-        index = self.table.indexAt(pos)
+    def _context_menu(self, pos, index=None, at=None):
+        """The list's right-click menu (or the cards', which pass the entry's `index` and the global `at`)."""
+        index = self.table.indexAt(pos) if index is None else index
+        at = at or self.table.viewport().mapToGlobal(pos)
         if not index.isValid():  # empty space below the entries: New entry (New note in Notes)
             if self._editable():  # (an edit in progress is finished first, as with the button)
                 menu = RoundMenu(parent=self)
                 menu.addAction(self._new_entry_action())
-                menu.exec(self.table.viewport().mapToGlobal(pos), ani=False)
+                menu.exec(at, ani=False)
             return
         self.table.selectRow(index.row())
         e = self.model.data(index, Qt.UserRole)
@@ -3945,7 +5318,7 @@ class VaultView(QWidget):
         history = Action(icon("HISTORY"), "History…", triggered=self.show_history)
         history.setShortcut(QKeySequence("Ctrl+H"))
         menu.addAction(history)
-        menu.exec(self.table.viewport().mapToGlobal(pos), ani=False)
+        menu.exec(at, ani=False)
 
     def show_history(self):
         """Earlier versions of the selected entry; restore one, or copy an old password."""
@@ -6681,6 +8054,7 @@ class MainWindow(FluentWindow):
     def _on_health_checked(self):
         self.settings_view.health_card.set_score(self.health.score(), self.health.db is not None)
         self.vault.notes.update_chip()
+        self.vault.cards.schedule()  # the problems marked on the cards
 
     def toggle_full_screen(self):
         if self.isFullScreen():
