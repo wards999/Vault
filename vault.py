@@ -1881,11 +1881,7 @@ class CardView(QAbstractScrollArea):
         if self.opened is not None and self._opened_slot() is None:
             self.opened = None
         self._place_details()
-        self.tick.setInterval(1000)
-        if any(e["totp"] for e in entries):
-            self.tick.start()
-        else:
-            self.tick.stop()
+        self.sync_tick()
         self._show_current()
         self.viewport().update()
 
@@ -1907,9 +1903,23 @@ class CardView(QAbstractScrollArea):
         if t >= 1.0:
             self._place_details()
 
+    def sync_tick(self):
+        """The 2FA countdown runs only while the cards are on screen (not in the list, not minimised)."""
+        run = (self.isVisible() and not self.window().isMinimized()
+               and any(self.model.entries[row]["totp"] for _s, row, _r, _n in self.slots
+                       if row < len(self.model.entries)))
+        if run and not self.tick.isActive():
+            self.tick.start()
+            self.viewport().update()  # (catch up after a pause)
+        elif not run:
+            self.tick.stop()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.sync_tick()
+
     def _tick(self):
-        if self.isVisible():
-            self.viewport().update()
+        self.viewport().update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -8117,6 +8127,7 @@ class MainWindow(FluentWindow):
         if event.type() == QEvent.WindowStateChange:
             # Minimised (most of the time): nothing ticks. Restored: catch up straight away.
             self.vault.notes.pause(self.isMinimized())
+            self.vault.cards.sync_tick()
             if not self.locked:
                 self.saver.pause(self.isMinimized())
             if self.isMinimized():
