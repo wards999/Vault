@@ -15,6 +15,12 @@ def ok(label, cond, extra=""):
     if not cond: fails.append(label)
 
 ROUNDS = int(os.environ.get("VAULT_STRESS_ROUNDS", "60"))
+errors = []  # Python errors inside Qt's calls (drawing, events): printed, then counted
+_hook = sys.excepthook
+def _count(kind, value, tb):
+    errors.append(f"{kind.__name__}: {value}"[:300])
+    _hook(kind, value, tb)
+sys.excepthook = _count
 
 from pykeepass import create_database
 path = helpers.WORK / "search-stress.kdbx"
@@ -58,6 +64,12 @@ def native_parts():
     return found
 
 
+# A search that leaves few entries, drawn at once: before the fix the folder stacks still held rows
+# of the longer list and drawing read past its end (an error mid-drawing; on a Mac, then a crash)
+v.search.setText("riverside"); v.refresh(); cards.viewport().repaint()
+v.search.setText(""); v.refresh(); cards.viewport().repaint()
+QTest.qWait(300)
+ok("a narrowed search drawn at once: no error", not errors, errors[:3])
 ok("no part of the window is a native window to start with", not native_parts(), native_parts())
 rng = random.Random(18122026)
 queries = [w.split()[0].lower() for w in words] + ["riverside", "user1", "zz", "e", "pension 9"]
@@ -84,6 +96,7 @@ for r in range(ROUNDS):
         if parts:
             print("NATIVE PARTS:", parts, flush=True)
 
+ok("no errors while searching and drawing", not errors, errors[:3])
 ok(f"{ROUNDS} rounds of searching in the card view without a crash", True)
 ok("…and no part of the window became a native window", not native_parts(), native_parts())
 

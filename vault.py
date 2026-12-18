@@ -1831,8 +1831,10 @@ class CardView(QAbstractScrollArea):
         self.layout_timer.start()
 
     def _entries_changed(self):
+        # At once, not scheduled: the cards and stacks hold rows of the old list, and a repaint before
+        # the layout caught up read past its end (searching on a Mac crashed, 18 Dec 2026)
         self._glide_next = self.isVisible()
-        self.schedule()
+        self.relayout()
 
     def relayout(self):
         """Works out every card's place: rows of equal-width cards (as many columns as fit), double-width
@@ -1984,6 +1986,14 @@ class CardView(QAbstractScrollArea):
 
     def paintEvent(self, event):
         p = QPainter(self.viewport())
+        try:
+            self._paint(p, event)
+        finally:
+            # An error part way through must not leave the painter open: on a Mac the window's next
+            # update then crashed (Qt flushed a drawing surface it no longer had)
+            p.end()
+
+    def _paint(self, p, event):
         p.setRenderHint(QPainter.Antialiasing)
         k = self.k()
         dark = isDarkTheme()
@@ -2177,7 +2187,7 @@ class CardView(QAbstractScrollArea):
         k = self.k()
         is_open = f["id"] in self._open
         hovered = self.hover == ("stack", j)
-        rows = self._stack_rows.get(f["id"], [])
+        rows = [row for row in self._stack_rows.get(f["id"], []) if row < len(self.model.entries)]
         lift = round(4 * k)
         front = QRectF(rect) if is_open else QRectF(rect).adjusted(0, 2 * lift, -2 * lift, 0)
         base = QColor(255, 255, 255, 12) if dark else QColor(255, 255, 255, 215)
